@@ -1,0 +1,154 @@
+/** The panel on the right that shows one commit: message, people, files. */
+import type { CommitDetails, FileChange, GraphData } from '../../core/types';
+import { avatarHue, fullDate, initials, plural, relTime } from './format';
+import { Icon } from './icons';
+import { post } from './vscode';
+
+interface Props {
+  data: GraphData;
+  colors: string[];
+  index: number;
+  details: CommitDetails | undefined;
+  onClose(): void;
+  onGoTo(commit: number): void;
+  onFocus(chain: number): void;
+  /** Open pull request on this commit's branch. */
+  pull?: { number: number; title: string; url: string };
+}
+
+export function Details({ data, colors, index, details, onClose, onGoTo, onFocus, pull }: Props) {
+  const c = data.commits[index];
+  const ch = data.chains[c.chain];
+  const refs = data.refs.filter((r) => r.commit === index && !(r.name === ch.name && ch.tip === index));
+  const body = details ? details.message.split('\n').slice(1).join('\n').trim() : '';
+  const firstParent = c.parents.length ? data.commits[c.parents[0]].hash : undefined;
+  const hue = avatarHue(c.email || c.author);
+  const files = details?.files ?? [];
+  const added = files.reduce((n, f) => n + (f.added ?? 0), 0);
+  const deleted = files.reduce((n, f) => n + (f.deleted ?? 0), 0);
+
+  return (
+    <aside class="details" aria-label="Commit details">
+      <header class="d-top">
+        <span class="d-kicker">{c.parents.length > 1 ? 'Merge commit' : 'Commit'}</span>
+        <button class="icon-btn" onClick={onClose} title="Close (Esc)" aria-label="Close details">
+          <Icon name="close" />
+        </button>
+      </header>
+      <div class="d-scroll">
+        <h2 class="d-title">{c.subject || '(no message)'}</h2>
+        <div class="d-person">
+          <span class="avatar" style={{ background: `hsl(${hue} 55% 45% / .22)`, color: `hsl(${hue} 60% 62%)` }}>
+            {initials(c.author)}
+          </span>
+          <div>
+            <div class="d-name">{c.author}</div>
+            <div class="d-when" title={fullDate(c.time)}>
+              {relTime(c.time)} · {fullDate(c.time)}
+            </div>
+          </div>
+        </div>
+
+        <div class="d-chips">
+          <button class="chip branch" style={{ '--c': colors[c.chain] }} onClick={() => onFocus(c.chain)} title="Focus this branch">
+            <span class="dot" style={{ background: colors[c.chain] }} />
+            {ch.name}
+          </button>
+          {index === data.head && <span class="chip here">HEAD · you are here</span>}
+          {pull && (
+            <button class="chip pr" title={`Open pull request on GitHub: ${pull.title}`} onClick={() => post({ type: 'openUrl', url: pull.url })}>
+              <Icon name="pr" size={12} />#{pull.number}
+            </button>
+          )}
+          {refs.map((r) => (
+            <span key={r.name} class="chip ref">
+              {r.kind === 'tag' && <Icon name="tag" size={12} />}
+              {r.name}
+            </span>
+          ))}
+        </div>
+
+        <div class="d-hash">
+          <code>{c.hash}</code>
+          <button class="icon-btn small" title="Copy hash" aria-label="Copy hash" onClick={() => post({ type: 'copy', text: c.hash, label: 'hash' })}>
+            <Icon name="copy" size={14} />
+          </button>
+        </div>
+
+        {body && <pre class="d-body">{body}</pre>}
+
+        {c.parents.length > 0 && (
+          <div class="d-parents">
+            <span class="muted">{c.parents.length > 1 ? 'Parents' : 'Parent'}</span>
+            {c.parents.map((p) => (
+              <button key={p} class="link mono" onClick={() => onGoTo(p)} title={data.commits[p].subject}>
+                {data.commits[p].hash.slice(0, 7)}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div class="d-files-head">
+          <span>{details ? plural(files.length, 'file') + ' changed' : 'Changes'}</span>
+          {details && files.length > 0 && (
+            <span>
+              <span class="add">+{added}</span> <span class="del">−{deleted}</span>
+            </span>
+          )}
+        </div>
+        <FileList files={details?.files} onOpen={(f) => post({ type: 'openDiff', hash: c.hash, firstParent, path: f.path, oldPath: f.oldPath })} />
+      </div>
+    </aside>
+  );
+}
+
+/** Changed files with +/− bars. While `files` is undefined, shows a loading skeleton. */
+export function FileList({ files, onOpen }: { files: FileChange[] | undefined; onOpen(f: FileChange): void }) {
+  const maxChange = Math.max(1, ...(files ?? []).map((f) => (f.added ?? 0) + (f.deleted ?? 0)));
+  return (
+    <>
+      {!files && (
+        <div class="skeleton">
+          <span />
+          <span />
+          <span />
+        </div>
+      )}
+      {files && files.length === 0 && <p class="muted">No file changes.</p>}
+      {files && files.length > 0 && (
+        <ul class="files">
+          {files.map((f) => {
+            const slash = f.path.lastIndexOf('/');
+            const name = f.path.slice(slash + 1);
+            const dir = slash >= 0 ? f.path.slice(0, slash) : '';
+            const a = f.added ?? 0;
+            const d = f.deleted ?? 0;
+            return (
+              <li key={f.path}>
+                <button
+                  class="file"
+                  title={`Open diff: ${f.oldPath ? `${f.oldPath} → ` : ''}${f.path}`}
+                  onClick={() => onOpen(f)}
+                >
+                  <Icon name="file" size={14} />
+                  <span class="fname">{name}</span>
+                  {dir && <span class="fdir">{dir}</span>}
+                </button>
+                {f.added === null ? (
+                  <span class="muted small">binary</span>
+                ) : (
+                  <span class="fstat" title={`+${a} −${d}`}>
+                    <span class="bar">
+                      <span class="bar-add" style={{ width: `${(a / maxChange) * 100}%` }} />
+                      <span class="bar-del" style={{ width: `${(d / maxChange) * 100}%` }} />
+                    </span>
+                  </span>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </>
+  );
+}

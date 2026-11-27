@@ -1,0 +1,10 @@
+# Skipped by searches (ripgrep reads this file even outside a git repository)
+node_modules/
+dist/
+out/
+dev/.cache/
+dev/test-repo/
+package-lock.json
+*.vsix
+*.log
+*.map

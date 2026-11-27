@@ -1,0 +1,14 @@
+node_modules/
+dist/
+out/
+*.vsix
+dev/graph.json
+dev/test-repo/
+dev/.cache/
+
+# Local / private
+.env
+.env.*
+*.log
+.DS_Store
+*.md

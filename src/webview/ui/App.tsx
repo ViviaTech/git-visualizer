@@ -1,0 +1,719 @@
+/** The whole webview: toolbar, branch list, map and commit details. */
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { computeLayout } from '../../core/layout';
+import type { HostMessage } from '../../core/protocol';
+import type { CommitDetails, CompareResult, GraphData, PullsInfo, RefTarget, RepoPayload } from '../../core/types';
+import { ListView } from '../list/listView';
+import { MapController, type ContextTarget, type Hover } from '../map/controller';
+import { buildModel } from '../map/model';
+import { readTheme } from '../map/theme';
+import { Compare } from './Compare';
+import { Details } from './Details';
+import { plural, relTime } from './format';
+import { Help } from './Help';
+import { Icon } from './icons';
+import { ContextMenu, type MenuItem } from './Menu';
+import { PeoplePopover, people, personKey } from './People';
+import { PullsPopover, matchPulls } from './Pulls';
+import { Search } from './Search';
+import { Sidebar } from './Sidebar';
+import { loadSettings, post, saveSettings, type Settings } from './vscode';
+
+type Status = { kind: 'loading' } | { kind: 'ready' } | { kind: 'error'; message: string };
+type MenuState = { target: ContextTarget; x: number; y: number } | null;
+
+/** Older commit first: lower generation, then earlier time. */
+const ordered = (d: GraphData, a: number, b: number): [number, number] => {
+  const ca = d.commits[a];
+  const cb = d.commits[b];
+  return ca.gen < cb.gen || (ca.gen === cb.gen && ca.time <= cb.time) ? [a, b] : [b, a];
+};
+
+export function App() {
+  const [payload, setPayload] = useState<RepoPayload | null>(null);
+  const [keepView, setKeepView] = useState(false);
+  const [status, setStatus] = useState<Status>({ kind: 'loading' });
+  const [settings, setSettings] = useState<Settings>(loadSettings);
+  const [focus, setFocus] = useState(-1);
+  const [selected, setSelected] = useState(-1);
+  const [details, setDetails] = useState<Map<string, CommitDetails>>(new Map());
+  const [hover, setHover] = useState<Hover | null>(null);
+  const [zoomText, setZoomText] = useState('');
+  const [help, setHelp] = useState(false);
+  const [toast, setToast] = useState('');
+  const [searchFocus, setSearchFocus] = useState(0);
+  const [dark, setDark] = useState(() => readTheme().dark);
+  const [compare, setCompare] = useState(-1);
+  const [compares, setCompares] = useState<Map<string, CompareResult>>(new Map());
+  const [pulls, setPulls] = useState<PullsInfo | null>(null);
+  const [menu, setMenu] = useState<MenuState>(null);
+  const [popover, setPopover] = useState<'people' | 'pulls' | null>(null);
+
+  // Follow VS Code theme changes (it toggles classes on <body>).
+  useEffect(() => {
+    const mo = new MutationObserver(() => setDark(readTheme().dark));
+    mo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+    return () => mo.disconnect();
+  }, []);
+
+  const stageRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const miniRef = useRef<HTMLCanvasElement>(null);
+  const ctrl = useRef<MapController | null>(null);
+  const listHost = useRef<HTMLDivElement>(null);
+  const list = useRef<ListView | null>(null);
+  const [stats, setStats] = useState<Map<string, [number, number]>>(new Map());
+  const [avatars, setAvatars] = useState<Map<string, string | null>>(new Map());
+
+  const update = (patch: Partial<Settings>) =>
+    setSettings((s) => {
+      const next = { ...s, ...patch };
+      saveSettings(next);
+      return next;
+    });
+
+  // --- Layout is computed here, so toggles like "shorten lines" are instant ---
+  const graph = useMemo(
+    () => (payload ? computeLayout(payload.snapshot, payload.repoName, { shorten: settings.shorten }) : null),
+    [payload, settings.shorten],
+  );
+  const model = useMemo(() => (graph ? buildModel(graph, dark) : null), [graph, dark]);
+  const hidden = useMemo(() => {
+    const set = new Set<number>();
+    if (graph) graph.chains.forEach((c, i) => settings.hidden.includes(c.name) && !c.isHead && set.add(i));
+    return set;
+  }, [graph, settings.hidden]);
+
+  // --- Author filter and pull requests ------------------------------------------------
+  const personList = useMemo(() => (graph ? people(graph) : []), [graph]);
+  const author = settings.author && personList.some((p) => p.key === settings.author) ? settings.author : null;
+  const authorPerson = author ? personList.find((p) => p.key === author) : undefined;
+  const masks = useMemo(() => {
+    if (!graph || !author) return { authorMask: null, chainMask: null };
+    const authorMask = new Uint8Array(graph.commits.length);
+    const chainMask = new Uint8Array(graph.chains.length);
+    graph.commits.forEach((c, i) => {
+      if (personKey(c.author, c.email) === author) {
+        authorMask[i] = 1;
+        chainMask[c.chain] = 1;
+      }
+    });
+    return { authorMask, chainMask };
+  }, [graph, author]);
+  const matched = useMemo(() => (graph ? matchPulls(graph, pulls) : new Map()), [graph, pulls]);
+  const pullNumbers = useMemo(() => new Map([...matched].map(([chain, pr]) => [chain, pr.number])), [matched]);
+
+  // Keep focus, selection and comparison pointing at the same things across reloads.
+  const prev = useRef<{ focus?: string; selected?: string; compare?: string }>({});
+  useEffect(() => {
+    if (!graph) return;
+    const { focus: f, selected: s, compare: c } = prev.current;
+    setFocus(f ? graph.chains.findIndex((x) => x.name === f) : -1);
+    setSelected(s ? graph.commits.findIndex((x) => x.hash === s) : -1);
+    setCompare(c ? graph.commits.findIndex((x) => x.hash === c) : -1);
+  }, [graph]);
+  useEffect(() => {
+    prev.current = {
+      focus: graph && focus >= 0 ? graph.chains[focus]?.name : undefined,
+      selected: graph && selected >= 0 ? graph.commits[selected]?.hash : undefined,
+      compare: graph && compare >= 0 ? graph.commits[compare]?.hash : undefined,
+    };
+  }, [graph, focus, selected, compare]);
+
+  const comparing = graph && selected >= 0 && compare >= 0 && compare !== selected ? ordered(graph, selected, compare) : null;
+  const compareKey = comparing && graph ? `${graph.commits[comparing[0]].hash}..${graph.commits[comparing[1]].hash}` : '';
+  useEffect(() => {
+    if (!comparing || !graph || compares.has(compareKey)) return;
+    post({ type: 'compare', from: graph.commits[comparing[0]].hash, to: graph.commits[comparing[1]].hash });
+  }, [compareKey]);
+
+  const select = useCallback((i: number) => {
+    setSelected(i);
+    setCompare(-1);
+  }, []);
+  /** Ctrl+click: compare with the selected commit, or select it when nothing is. */
+  const compareWith = useCallback((i: number) => {
+    setSelected((s) => {
+      if (s < 0 || s === i) {
+        setCompare(-1);
+        return i;
+      }
+      setCompare(i);
+      return s;
+    });
+  }, []);
+
+  // --- Map controller -------------------------------------------------------------
+  useEffect(() => {
+    const c = new MapController(stageRef.current!, canvasRef.current!, miniRef.current!, {
+      onSelect: select,
+      onCompare: compareWith,
+      onContext: (target, x, y) => {
+        setPopover(null);
+        setMenu({ target, x, y });
+      },
+      onFocus: (i) => setFocus(i),
+      onHover: setHover,
+      onStatus: setZoomText,
+      onOpenChanges: () => post({ type: 'openChanges' }),
+    });
+    ctrl.current = c;
+    return () => c.dispose();
+  }, []);
+
+  // A new model from the same payload (theme change, "shorten lines" toggle)
+  // keeps the camera where it is. Only a fresh payload may reset it.
+  const lastPayload = useRef<RepoPayload | null>(null);
+  useEffect(() => {
+    if (!model) return;
+    const samePayload = lastPayload.current === payload;
+    lastPayload.current = payload;
+    ctrl.current?.setModel(model, keepView || samePayload);
+  }, [model]);
+
+  useEffect(() => {
+    ctrl.current?.setState({
+      focus,
+      selected,
+      compare: comparing ? compare : -1,
+      hidden,
+      dimMerged: settings.dimMerged,
+      uncommitted: payload?.uncommitted ?? 0,
+      authorMask: masks.authorMask,
+      chainMask: masks.chainMask,
+      pulls: pullNumbers,
+    });
+  }, [focus, selected, compare, hidden, settings.dimMerged, payload?.uncommitted, masks, pullNumbers]);
+
+  // --- List view ---------------------------------------------------------------------
+  const isList = settings.view === 'list';
+  const viewRef = useRef(settings.view);
+  viewRef.current = settings.view;
+  const graphRef = useRef(graph);
+  graphRef.current = graph;
+  const listState = () => ({
+    data: graph,
+    colors: model?.colors ?? [],
+    hidden,
+    focus,
+    selected,
+    compare: comparing ? compare : -1,
+    dimMerged: settings.dimMerged,
+    uncommitted: payload?.uncommitted ?? 0,
+    authorMask: masks.authorMask,
+    chainMask: masks.chainMask,
+    pulls: pullNumbers,
+    stats,
+    avatars,
+    personKey,
+  });
+  useEffect(() => {
+    if (!isList || !listHost.current) return;
+    const v = new ListView(
+      listHost.current,
+      {
+        onSelect: select,
+        onCompare: compareWith,
+        onFocus: (i) => setFocus(i),
+        onContext: (target, x, y) => {
+          setPopover(null);
+          setMenu({ target, x, y });
+        },
+        onOpenChanges: () => post({ type: 'openChanges' }),
+        onNeed: (hashes, people) => {
+          if (hashes.length) post({ type: 'stats', hashes });
+          if (people.length) post({ type: 'avatars', people });
+        },
+      },
+      listState(),
+    );
+    list.current = v;
+    if (selected >= 0) v.scrollToCommit(selected, false);
+    return () => {
+      v.dispose();
+      list.current = null;
+    };
+  }, [isList]);
+  useEffect(() => {
+    list.current?.set(listState());
+  }, [graph, model, hidden, focus, selected, compare, settings.dimMerged, payload?.uncommitted, masks, pullNumbers, stats, avatars]);
+
+  // Ask for file details when a commit is selected.
+  useEffect(() => {
+    if (!graph || selected < 0) return;
+    const c = graph.commits[selected];
+    if (c && !details.has(c.hash)) {
+      post({ type: 'details', hash: c.hash, firstParent: c.parents.length ? graph.commits[c.parents[0]].hash : undefined });
+    }
+  }, [graph, selected]);
+
+  // --- Messages from the extension ------------------------------------------------------
+  useEffect(() => {
+    const onMsg = (e: MessageEvent<HostMessage>) => {
+      const m = e.data;
+      if (m.type === 'loading') setStatus((s) => (s.kind === 'error' ? { kind: 'loading' } : s));
+      else if (m.type === 'repo') {
+        setKeepView(m.keepView);
+        setPayload(m.payload);
+        setStatus({ kind: 'ready' });
+      } else if (m.type === 'uncommitted') setPayload((p) => (p ? { ...p, uncommitted: m.count } : p));
+      else if (m.type === 'details') setDetails((d) => new Map(d).set(m.details.hash, m.details));
+      else if (m.type === 'compare') setCompares((d) => new Map(d).set(`${m.result.from}..${m.result.to}`, m.result));
+      else if (m.type === 'pulls') setPulls(m.pulls);
+      else if (m.type === 'stats') setStats((d) => new Map([...d, ...Object.entries(m.stats)]));
+      else if (m.type === 'avatars') setAvatars((d) => new Map([...d, ...Object.entries(m.urls)]));
+      else if (m.type === 'error') setStatus({ kind: 'error', message: m.message });
+      else if (m.type === 'toast') setToast(m.text);
+    };
+    window.addEventListener('message', onMsg);
+    post({ type: 'ready' });
+    return () => window.removeEventListener('message', onMsg);
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(''), 1800);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  // --- Actions ------------------------------------------------------------------------
+  const focusChain = useCallback((i: number, fly = true) => {
+    setFocus(i);
+    if (i < 0 || !fly) return;
+    const g = graphRef.current;
+    if (viewRef.current === 'list') {
+      if (g) list.current?.scrollToCommit(g.chains[i].tip);
+    } else ctrl.current?.flyToChain(i);
+  }, []);
+  const goToCommit = useCallback((i: number) => {
+    select(i);
+    if (viewRef.current === 'list') list.current?.scrollToCommit(i);
+    else ctrl.current?.flyToCommit(i);
+  }, []);
+  /** Arrow keys in the list: move the selection one row. */
+  const step = (delta: number) => {
+    const next = list.current?.neighbour(selected, delta) ?? -1;
+    if (next >= 0) goToCommit(next);
+  };
+  const goHead = () => {
+    if (graph && graph.head >= 0) {
+      setFocus(-1);
+      goToCommit(graph.head);
+    }
+  };
+  const toggleHidden = (names: string[], hide: boolean) => {
+    const set = new Set(settings.hidden);
+    names.forEach((n) => (hide ? set.add(n) : set.delete(n)));
+    update({ hidden: [...set] });
+  };
+
+  // --- Right-click menus ---------------------------------------------------------------
+  const commitTarget = (i: number): RefTarget => ({ kind: 'commit', name: graph!.commits[i].hash, hash: graph!.commits[i].hash });
+  const chainTarget = (i: number): RefTarget | null => {
+    const ch = graph!.chains[i];
+    if (ch.nameSource !== 'ref' || ch.kind === 'anon' || ch.kind === 'head') return null;
+    return { kind: ch.kind, name: ch.name, hash: graph!.commits[ch.tip].hash };
+  };
+
+  const commitMenu = (i: number): MenuItem[] => {
+    const g = graph!;
+    const c = g.commits[i];
+    const items: MenuItem[] = [
+      { label: 'Show details', icon: 'message', run: () => select(i) },
+      { label: 'Copy hash', icon: 'copy', run: () => post({ type: 'copy', text: c.hash, label: 'hash' }) },
+      { label: 'Copy message', icon: 'copy', run: () => post({ type: 'copy', text: c.subject, label: 'message' }) },
+      'sep',
+    ];
+    if (selected >= 0 && selected !== i) {
+      items.push({ label: `Compare with ${g.commits[selected].hash.slice(0, 7)}`, icon: 'compare', hint: 'Ctrl+click', run: () => setCompare(i) });
+    }
+    if (g.head >= 0 && g.head !== i) {
+      items.push({
+        label: 'Compare with HEAD',
+        icon: 'compare',
+        run: () => {
+          setSelected(g.head);
+          setCompare(i);
+        },
+      });
+    }
+    if (items[items.length - 1] !== 'sep') items.push('sep');
+    items.push(
+      { label: 'Create branch here…', icon: 'branch', run: () => post({ type: 'action', action: { kind: 'createBranch', hash: c.hash } }) },
+      { label: 'Create tag here…', icon: 'tag', run: () => post({ type: 'action', action: { kind: 'createTag', hash: c.hash } }) },
+    );
+    if (g.head !== i) items.push({ label: 'Check out this commit…', icon: 'checkout', run: () => post({ type: 'action', action: { kind: 'checkout', target: commitTarget(i) } }) });
+    return items;
+  };
+
+  const chainMenu = (i: number): MenuItem[] => {
+    const g = graph!;
+    const ch = g.chains[i];
+    const t = chainTarget(i);
+    const pr = matched.get(i);
+    const items: MenuItem[] = [
+      { label: focus === i ? 'Show all branches' : 'Focus this branch', icon: 'target', run: () => (focus === i ? setFocus(-1) : focusChain(i)) },
+      { label: 'Copy name', icon: 'copy', run: () => post({ type: 'copy', text: ch.name, label: 'branch name' }) },
+    ];
+    if (!ch.isHead) items.push({ label: 'Hide from the map', icon: 'eyeOff', run: () => toggleHidden([ch.name], true) });
+    if (pr) items.push({ label: `Open pull request #${pr.number}`, icon: 'pr', run: () => post({ type: 'openUrl', url: pr.url }) });
+    if (t) {
+      items.push('sep');
+      if (!ch.isHead) {
+        items.push({
+          label: t.kind === 'remote' ? `Check out ${t.name.slice(t.name.indexOf('/') + 1)}` : t.kind === 'tag' ? 'Check out this tag…' : 'Check out',
+          icon: 'checkout',
+          run: () => post({ type: 'action', action: { kind: 'checkout', target: t } }),
+        });
+        if (g.headBranch && t.kind !== 'tag') {
+          items.push({ label: `Merge into ${g.headBranch}…`, icon: 'merge', run: () => post({ type: 'action', action: { kind: 'merge', target: t } }) });
+        }
+      }
+      items.push({ label: 'Create branch from here…', icon: 'branch', run: () => post({ type: 'action', action: { kind: 'createBranch', hash: t.hash } }) });
+      if (t.kind === 'branch' && !ch.isHead) {
+        items.push('sep', { label: 'Delete branch…', icon: 'trash', danger: true, run: () => post({ type: 'action', action: { kind: 'deleteBranch', name: t.name } }) });
+      }
+    }
+    return items;
+  };
+
+  const mapMenu = (): MenuItem[] => [
+    { label: 'Go to HEAD', icon: 'target', hint: 'H', run: goHead },
+    { label: 'Show everything', icon: 'fit', hint: '0', run: () => ctrl.current?.fitAll() },
+    { label: 'Fit time to width', icon: 'fitTime', run: () => ctrl.current?.fitTime() },
+  ];
+
+  // --- Keyboard ---------------------------------------------------------------------------
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      // Open menus and popovers handle their own keys.
+      if (menu || popover) return;
+      const typing = (e.target as HTMLElement).tagName === 'INPUT';
+      if ((e.key === '/' && !typing) || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f')) {
+        e.preventDefault();
+        setSearchFocus((n) => n + 1);
+        return;
+      }
+      if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
+      const c = ctrl.current;
+      const keys: Record<string, () => void> = {
+        '+': () => c?.zoom(1.5),
+        '=': () => c?.zoom(1.5),
+        '-': () => c?.zoom(1 / 1.5),
+        ']': () => c?.stretchTime(1.5),
+        '[': () => c?.stretchTime(1 / 1.5),
+        '0': () => (isList ? list.current?.scrollToTop() : c?.fitAll()),
+        v: () => update({ view: isList ? 'map' : 'list' }),
+        V: () => update({ view: isList ? 'map' : 'list' }),
+        h: goHead,
+        H: goHead,
+        b: () => update({ sidebar: !settings.sidebar }),
+        B: () => update({ sidebar: !settings.sidebar }),
+        '?': () => setHelp(true),
+        a: () => setPopover('people'),
+        A: () => setPopover('people'),
+        ArrowLeft: () => c?.pan(90, 0),
+        ArrowRight: () => c?.pan(-90, 0),
+        ArrowUp: () => (isList ? step(-1) : c?.pan(0, 90)),
+        ArrowDown: () => (isList ? step(1) : c?.pan(0, -90)),
+        Escape: () => {
+          if (help) setHelp(false);
+          else if (comparing) setCompare(-1);
+          else if (selected >= 0) setSelected(-1);
+          else if (focus >= 0) setFocus(-1);
+          else update({ author: null });
+        },
+      };
+      const fn = keys[e.key];
+      if (fn) {
+        e.preventDefault();
+        fn();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  // --- View ---------------------------------------------------------------------------------
+  const colors = model?.colors ?? [];
+  const headChain = graph && graph.head >= 0 ? graph.chains[graph.commits[graph.head].chain] : null;
+  const openCount = graph ? graph.chains.filter((c) => c.nameSource === 'ref' && !c.merged && c.kind !== 'tag').length : 0;
+
+  return (
+    <div class={`app ${settings.sidebar ? 'with-side' : ''} ${selected >= 0 && graph ? 'with-details' : ''}`}>
+      <header class="toolbar">
+        <button
+          class={`icon-btn ${settings.sidebar ? 'on' : ''}`}
+          title="Branch list (B)"
+          aria-label="Toggle branch list"
+          aria-pressed={settings.sidebar}
+          onClick={() => update({ sidebar: !settings.sidebar })}
+        >
+          <Icon name="sidebar" />
+        </button>
+        <div class="repo">
+          <span class="repo-name">{graph?.repoName ?? 'Git Graph'}</span>
+          {headChain && (
+            <button class="head-chip" onClick={goHead} title="Go to HEAD (H)">
+              <span class="dot" style={{ background: colors[graph!.commits[graph!.head].chain] }} />
+              {graph!.headBranch ?? 'detached HEAD'}
+            </button>
+          )}
+          {graph && (
+            <span class="stats" title={graph.truncated ? 'Only the newest commits are loaded. Raise "gitGraphMap.maxCommits" to load more.' : ''}>
+              {plural(graph.commits.length, 'commit')} · {plural(openCount, 'open branch', 'open branches')}
+              {graph.truncated && ' · newest only'}
+            </span>
+          )}
+        </div>
+        <Search data={graph} colors={colors} focusKey={searchFocus} onPickChain={(i) => { setSelected(-1); focusChain(i); }} onPickCommit={(i) => { setFocus(-1); goToCommit(i); }} />
+        <div class="seg" role="group" aria-label="View">
+          <button class={isList ? 'on' : ''} aria-pressed={isList} title="One commit per row (V)" onClick={() => update({ view: 'list' })}>
+            <Icon name="list" size={14} />
+            List
+          </button>
+          <button class={!isList ? 'on' : ''} aria-pressed={!isList} title="Pan and zoom the history (V)" onClick={() => update({ view: 'map' })}>
+            <Icon name="map" size={14} />
+            Map
+          </button>
+        </div>
+        <div class="tool-group" role="group" aria-label="Filters">
+          <div class="pop-anchor">
+            <button
+              class={`icon-btn ${author ? 'on' : ''}`}
+              title={authorPerson ? `Showing commits by ${authorPerson.name} (A)` : 'Filter by author (A)'}
+              aria-label="Filter by author"
+              aria-expanded={popover === 'people'}
+              onClick={() => setPopover(popover === 'people' ? null : 'people')}
+            >
+              <Icon name="people" />
+            </button>
+            {popover === 'people' && graph && (
+              <PeoplePopover list={personList} me={payload?.me} author={author} onPick={(key) => update({ author: key })} onClose={() => setPopover(null)} />
+            )}
+          </div>
+          {pulls && pulls.state !== 'none' && (
+            <div class="pop-anchor">
+              <button
+                class={`icon-btn ${popover === 'pulls' ? 'on' : ''}`}
+                title={pulls.state === 'ok' ? `${plural(pulls.items.length, 'open pull request')}` : 'Pull requests'}
+                aria-label="Pull requests"
+                aria-expanded={popover === 'pulls'}
+                onClick={() => setPopover(popover === 'pulls' ? null : 'pulls')}
+              >
+                <Icon name="pr" />
+                {pulls.state === 'ok' && pulls.items.length > 0 && <span class="badge">{pulls.items.length}</span>}
+                {pulls.state === 'signin' && <span class="badge dot-badge" />}
+              </button>
+              {popover === 'pulls' && graph && (
+                <PullsPopover pulls={pulls} matched={matched} colors={colors} onGo={(i) => { select(-1); focusChain(i); }} onClose={() => setPopover(null)} />
+              )}
+            </div>
+          )}
+        </div>
+        <div class="tool-group" role="group" aria-label="Map options">
+          <button
+            hidden={isList}
+            class={`icon-btn ${settings.shorten ? 'on' : ''}`}
+            title={settings.shorten ? 'Long lines are shortened (click to draw them in full)' : 'Shorten long lines'}
+            aria-pressed={settings.shorten}
+            aria-label="Shorten long lines"
+            onClick={() => update({ shorten: !settings.shorten })}
+          >
+            <Icon name="scissors" />
+          </button>
+          <button
+            class={`icon-btn ${settings.dimMerged ? 'on' : ''}`}
+            title={settings.dimMerged ? 'Merged branches are faded (click to show them in full colour)' : 'Fade merged branches'}
+            aria-pressed={settings.dimMerged}
+            aria-label="Fade merged branches"
+            onClick={() => update({ dimMerged: !settings.dimMerged })}
+          >
+            <Icon name="fade" />
+          </button>
+          <button class="icon-btn" title="Refresh" aria-label="Refresh" onClick={() => post({ type: 'refresh' })}>
+            <Icon name="refresh" />
+          </button>
+          <button class="icon-btn" title="How to read the map (?)" aria-label="Help" onClick={() => setHelp(true)}>
+            <Icon name="help" />
+          </button>
+        </div>
+      </header>
+
+      {settings.sidebar && graph && (
+        <Sidebar
+          data={graph}
+          colors={colors}
+          focus={focus}
+          hidden={hidden}
+          folded={settings.folded}
+          onFocus={(i) => {
+            setSelected(-1);
+            focusChain(i);
+          }}
+          onToggleHidden={(i) => toggleHidden([graph.chains[i].name], !hidden.has(i))}
+          onSetHidden={(list, hide) => toggleHidden(list.map((i) => graph.chains[i].name), hide)}
+          onToggleFold={(id) => update({ folded: settings.folded.includes(id) ? settings.folded.filter((f) => f !== id) : [...settings.folded, id] })}
+          onGoToCommit={(i) => {
+            setFocus(-1);
+            goToCommit(i);
+          }}
+          pulls={pullNumbers}
+          onContext={(i, x, y) => {
+            setPopover(null);
+            setMenu({ target: { kind: 'chain', index: i }, x, y });
+          }}
+        />
+      )}
+
+      <main class={`stage ${isList ? 'list-mode' : ''}`} ref={stageRef}>
+        {isList && <div class="list-host" ref={listHost} />}
+        <canvas ref={canvasRef} class="map" role="img" aria-label="Map of the git history. Newest commits are on the left." />
+        <div class="map-controls" role="group" aria-label="Zoom">
+          <button class="icon-btn" title="Zoom in (+)" aria-label="Zoom in" onClick={() => ctrl.current?.zoom(1.5)}>
+            <Icon name="plus" />
+          </button>
+          <button class="icon-btn" title="Zoom out (−)" aria-label="Zoom out" onClick={() => ctrl.current?.zoom(1 / 1.5)}>
+            <Icon name="minus" />
+          </button>
+          <button class="icon-btn" title="Show everything (0)" aria-label="Show everything" onClick={() => ctrl.current?.fitAll()}>
+            <Icon name="fit" />
+          </button>
+          <button class="icon-btn" title="Go to HEAD (H)" aria-label="Go to HEAD" onClick={goHead}>
+            <Icon name="target" />
+          </button>
+        </div>
+        <div class="zoom-chip">{zoomText}</div>
+        <canvas ref={miniRef} class="minimap" title="Overview: click to jump" />
+        <div class="stage-chips">
+          {focus >= 0 && graph && graph.chains[focus] && (
+            <div class="focus-chip">
+              <span class="dot" style={{ background: colors[focus] }} />
+              Showing <strong>{graph.chains[focus].name}</strong>
+              <button class="link" onClick={() => setFocus(-1)}>
+                Show all
+              </button>
+            </div>
+          )}
+          {authorPerson && (
+            <div class="focus-chip">
+              <Icon name="people" size={14} />
+              Commits by <strong>{authorPerson.name}</strong>
+              <span class="muted">{authorPerson.count}</span>
+              <button class="link" onClick={() => update({ author: null })}>
+                Everyone
+              </button>
+            </div>
+          )}
+          {comparing && (
+            <div class="focus-chip">
+              <Icon name="compare" size={14} />
+              Comparing <code>{graph!.commits[comparing[0]].hash.slice(0, 7)}</code>→<code>{graph!.commits[comparing[1]].hash.slice(0, 7)}</code>
+              <button class="link" onClick={() => setCompare(-1)}>
+                Stop
+              </button>
+            </div>
+          )}
+        </div>
+        {hover && graph && <Tooltip hover={hover} graph={graph} colors={colors} />}
+        {status.kind === 'loading' && !graph && (
+          <div class="overlay">
+            <span class="spinner" />
+            <span>Reading history…</span>
+          </div>
+        )}
+        {status.kind === 'error' && (
+          <div class="overlay">
+            <strong>Couldn't read this repository</strong>
+            <span class="muted">{status.message}</span>
+            <button class="btn" onClick={() => post({ type: 'refresh' })}>
+              Try again
+            </button>
+          </div>
+        )}
+        {status.kind === 'ready' && graph && graph.commits.length === 0 && (
+          <div class="overlay">
+            <strong>No commits yet</strong>
+            <span class="muted">Make your first commit and it will show up here.</span>
+          </div>
+        )}
+        {toast && <div class="toast">{toast}</div>}
+      </main>
+
+      {comparing && graph && (
+        <Compare
+          data={graph}
+          colors={colors}
+          older={comparing[0]}
+          newer={comparing[1]}
+          result={compares.get(compareKey)}
+          onClose={() => setCompare(-1)}
+          onGoTo={(i) => ctrl.current?.flyToCommit(i)}
+        />
+      )}
+      {!comparing && selected >= 0 && graph && graph.commits[selected] && (
+        <Details
+          data={graph}
+          colors={colors}
+          index={selected}
+          details={details.get(graph.commits[selected].hash)}
+          pull={matched.get(graph.commits[selected].chain)}
+          onClose={() => setSelected(-1)}
+          onGoTo={goToCommit}
+          onFocus={(i) => focusChain(i)}
+        />
+      )}
+
+      {menu && graph && (
+        <ContextMenu
+          x={menu.x}
+          y={menu.y}
+          title={
+            menu.target.kind === 'commit'
+              ? `${graph.commits[menu.target.index].hash.slice(0, 7)} · ${graph.commits[menu.target.index].subject}`
+              : menu.target.kind === 'chain'
+                ? graph.chains[menu.target.index].name
+                : undefined
+          }
+          items={menu.target.kind === 'commit' ? commitMenu(menu.target.index) : menu.target.kind === 'chain' ? chainMenu(menu.target.index) : mapMenu()}
+          onClose={() => setMenu(null)}
+        />
+      )}
+
+      {help && <Help onClose={() => setHelp(false)} />}
+    </div>
+  );
+}
+
+function Tooltip({ hover, graph, colors }: { hover: Hover; graph: NonNullable<ReturnType<typeof computeLayout>>; colors: string[] }) {
+  let title = '';
+  let meta = '';
+  let color = '';
+  if (hover.kind === 'commit') {
+    const c = graph.commits[hover.index];
+    title = c.subject || '(no message)';
+    meta = `${c.author} · ${relTime(c.time)}`;
+    color = colors[c.chain];
+    meta += ` · ${graph.chains[c.chain].name}`;
+  } else if (hover.kind === 'stub') {
+    const s = hover.stub;
+    const t = graph.commits[s.target];
+    const name = graph.chains[s.chain].name;
+    color = colors[s.chain];
+    title = s.kind === 'merge' ? `${name} was merged` : s.kind === 'mergeEnd' ? `Merge of ${name}` : s.kind === 'fork' ? `${name} started here` : `Start of ${name}`;
+    meta = `${s.kind === 'merge' || s.kind === 'forkEnd' ? 'Continues' : 'Comes from'} ${relTime(t.time)} · click to jump there`;
+  } else {
+    title = 'Uncommitted changes';
+    meta = 'Click to open Source Control';
+  }
+  const x = Math.min(hover.x + 16, (document.querySelector('.stage') as HTMLElement).clientWidth - 300);
+  return (
+    <div class="tip" style={{ transform: `translate(${Math.max(6, x)}px, ${hover.y + 18}px)` }}>
+      <div class="tip-title">
+        {color && <span class="dot" style={{ background: color }} />}
+        {title}
+      </div>
+      <div class="tip-meta">{meta}</div>
+    </div>
+  );
+}

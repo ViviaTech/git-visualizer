@@ -1,0 +1,15 @@
+src/**
+test/**
+dev/**
+node_modules/**
+.vscode/**
+.*/**
+.gitignore
+**/*.map
+tsconfig.json
+esbuild.mjs
+vitest.config.*
+.ignore
+.*ignore
+ROADMAP.md
+COMO-FUNCIONA.md

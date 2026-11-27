@@ -1,0 +1,108 @@
+{
+  "name": "git-graph-map",
+  "displayName": "Git Graph Map",
+  "description": "See your git history as a map: pan, zoom, search branches and read commits at a glance.",
+  "version": "0.4.0",
+  "publisher": "viviatech",
+  "license": "UNLICENSED",
+  "private": true,
+  "engines": {
+    "vscode": "^1.93.0"
+  },
+  "categories": [
+    "SCM Providers",
+    "Visualization"
+  ],
+  "keywords": [
+    "git",
+    "graph",
+    "history",
+    "branches",
+    "log"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "extensionDependencies": [
+    "vscode.git"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "gitGraphMap.open",
+        "title": "Open",
+        "category": "Git Graph",
+        "icon": "$(graph)"
+      },
+      {
+        "command": "gitGraphMap.refresh",
+        "title": "Refresh",
+        "category": "Git Graph"
+      }
+    ],
+    "menus": {
+      "scm/title": [
+        {
+          "command": "gitGraphMap.open",
+          "when": "scmProvider == git",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "gitGraphMap.refresh",
+          "when": "gitGraphMap.panelOpen"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Git Graph Map",
+      "properties": {
+        "gitGraphMap.maxCommits": {
+          "type": "number",
+          "default": 3000,
+          "minimum": 100,
+          "maximum": 50000,
+          "description": "How many commits to load into the map. Bigger numbers show more history but load slower."
+        },
+        "gitGraphMap.showRemoteBranches": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show remote branches (like origin/feature) on the map."
+        },
+        "gitGraphMap.showStatusBar": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a Git Graph button in the status bar."
+        },
+        "gitGraphMap.showPullRequests": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show open GitHub pull requests on their branches. Uses your GitHub sign-in in VS Code if there is one; public repositories work without it."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run package",
+    "compile": "npm run check-types && node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "package": "npm run check-types && node esbuild.mjs --production",
+    "check-types": "tsc --noEmit",
+    "test": "vitest run",
+    "preview": "node dev/serve.mjs",
+    "vsix": "vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "@types/vscode": "1.93.0",
+    "@vscode/vsce": "^3.2.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  },
+  "dependencies": {
+    "preact": "^10.29.8"
+  }
+}

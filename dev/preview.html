@@ -1,0 +1,108 @@
+﻿<!DOCTYPE html>
+<html lang="en" class="vscode-dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Git Graph preview</title>
+<style>
+  /* Rough stand-ins for the variables VS Code gives a webview. */
+  html.vscode-dark {
+    --vscode-editor-background: #1f1f1f;
+    --vscode-foreground: #cccccc;
+    --vscode-descriptionForeground: #9d9d9d;
+    --vscode-widget-border: #3c3c3c;
+    --vscode-editorWidget-background: #252526;
+    --vscode-focusBorder: #0078d4;
+    --vscode-input-background: #313131;
+    --vscode-input-foreground: #cccccc;
+    --vscode-input-border: #3c3c3c;
+    --vscode-textLink-foreground: #4daafc;
+    --vscode-toolbar-hoverBackground: rgba(90, 93, 94, 0.31);
+    --vscode-font-family: "Segoe UI", system-ui, sans-serif;
+    --vscode-font-size: 13px;
+    --vscode-editor-font-family: Consolas, monospace;
+  }
+  html.vscode-light {
+    --vscode-editor-background: #ffffff;
+    --vscode-foreground: #3b3b3b;
+    --vscode-descriptionForeground: #717171;
+    --vscode-widget-border: #e5e5e5;
+    --vscode-editorWidget-background: #f8f8f8;
+    --vscode-focusBorder: #005fb8;
+    --vscode-input-background: #ffffff;
+    --vscode-input-foreground: #3b3b3b;
+    --vscode-input-border: #cecece;
+    --vscode-textLink-foreground: #005fb8;
+    --vscode-toolbar-hoverBackground: rgba(184, 184, 184, 0.31);
+    --vscode-font-family: "Segoe UI", system-ui, sans-serif;
+    --vscode-font-size: 13px;
+    --vscode-editor-font-family: Consolas, monospace;
+  }
+  #devbar { position: fixed; left: 10px; bottom: 40px; z-index: 10; font: 11px system-ui; opacity: 0.6; }
+  #devbar:hover { opacity: 1; }
+</style>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="vscode-dark">
+<div id="devbar"><button id="theme">Toggle theme</button></div>
+<div id="app"></div>
+<script>
+  // Fake VS Code API: answers the webview's messages with data from the dev server.
+  const params = new URLSearchParams(location.search);
+  const q = (extra) => {
+    const p = new URLSearchParams(extra);
+    if (params.get('repo')) p.set('repo', params.get('repo'));
+    if (params.get('max')) p.set('max', params.get('max'));
+    return p.toString();
+  };
+  const toWebview = (msg) => window.postMessage(msg, '*');
+  async function loadGraph(keepView) {
+    toWebview({ type: 'loading' });
+    const r = await fetch('/graph?' + q({}));
+    const j = await r.json();
+    if (!r.ok) toWebview({ type: 'error', message: j.error });
+    else {
+      toWebview({ type: 'repo', payload: j, keepView });
+      fetch('/pulls?' + q({})).then((r) => r.json()).then((pulls) => toWebview({ type: 'pulls', pulls }));
+    }
+  }
+  let state;
+  try { state = JSON.parse(localStorage.getItem('gg-state') || 'null'); } catch {}
+  window.acquireVsCodeApi = () => ({
+    getState: () => state,
+    setState: (s) => { state = s; try { localStorage.setItem('gg-state', JSON.stringify(s)); } catch {} },
+    postMessage: async (m) => {
+      if (m.type === 'ready') loadGraph(false);
+      if (m.type === 'refresh') loadGraph(true);
+      if (m.type === 'details') {
+        const r = await fetch('/details?' + q({ hash: m.hash, parent: m.firstParent ?? '' }));
+        toWebview({ type: 'details', details: await r.json() });
+      }
+      if (m.type === 'compare') {
+        const r = await fetch('/compare?' + q({ from: m.from, to: m.to }));
+        toWebview({ type: 'compare', result: await r.json() });
+      }
+      if (m.type === 'stats' || m.type === 'avatars') {
+        const r = await fetch('/' + m.type + '?' + q({}), { method: 'POST', body: JSON.stringify(m) });
+        const j = await r.json();
+        toWebview(m.type === 'stats' ? { type: 'stats', stats: j } : { type: 'avatars', urls: j });
+      }
+      if (m.type === 'action') toWebview({ type: 'toast', text: '(VS Code would run: ' + m.action.kind + ')' });
+      if (m.type === 'openUrl') toWebview({ type: 'toast', text: '(VS Code would open ' + m.url + ')' });
+      if (m.type === 'signInGitHub') toWebview({ type: 'toast', text: '(VS Code would ask you to sign in to GitHub)' });
+      if (m.type === 'copy') toWebview({ type: 'toast', text: 'Copied ' + m.label });
+      if (m.type === 'openChanges') toWebview({ type: 'toast', text: '(VS Code would open Source Control)' });
+      if (m.type === 'openDiff') toWebview({ type: 'toast', text: '(VS Code would open the diff of ' + m.path + ')' });
+    },
+  });
+  document.getElementById('theme').onclick = () => {
+    const b = document.body;
+    const dark = b.classList.contains('vscode-dark');
+    b.classList.toggle('vscode-dark', !dark);
+    b.classList.toggle('vscode-light', dark);
+    document.documentElement.className = b.className;
+  };
+</script>
+<script src="/webview.js"></script>
+</body>
+</html>
