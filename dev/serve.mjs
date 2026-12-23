@@ -1,6 +1,6 @@
 // Dev preview: serves the webview in a normal browser with a fake VS Code API,
 // reading a real repository through the same code the extension uses.
-// Usage: node dev/serve.mjs [path-to-repo]   (default: dev/test-repo)
+// Usage: node dev/serve.mjs [path-to-repo or GitHub link]   (default: dev/test-repo)
 import * as esbuild from 'esbuild';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
@@ -8,12 +8,13 @@ import { createRequire } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findGit } from './findGit.mjs';
+import { openRepo } from './openRepo.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..');
 const PORT = Number(process.env.PORT) || 5178;
-const defaultRepo = resolve(process.argv[2] ?? join(here, 'test-repo'));
 const git = findGit();
+const defaultRepo = openRepo(git, process.argv[2] ?? join(here, 'test-repo'), join(here, '.cache', 'repos'));
 
 // Bundle the Node-side code (git reading) and the webview.
 const coreOut = join(here, '.cache', 'core.cjs');
@@ -125,4 +126,10 @@ createServer(async (req, res) => {
     console.error(err);
     send(res, 500, 'application/json', JSON.stringify({ error: String(err?.message ?? err) }));
   }
-}).listen(PORT, () => console.log(`Git Graph preview on http://localhost:${PORT} (repo: ${defaultRepo})`));
+})
+  .on('error', (err) => {
+    if (err.code !== 'EADDRINUSE') throw err;
+    console.error(`A preview is already running on port ${PORT}. Stop it with Ctrl+C in its terminal and try again.`);
+    process.exit(1);
+  })
+  .listen(PORT, () => console.log(`Git Graph preview on http://localhost:${PORT} (repo: ${defaultRepo})`));
