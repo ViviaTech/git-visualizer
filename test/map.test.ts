@@ -1,11 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { Distances, QUIET_AFTER, branchStates } from '../src/core/branches';
+import { Distances, QUIET_AFTER, branchStates, mergeBase } from '../src/core/branches';
 import { computeLayout } from '../src/core/layout';
-import { mapLanes } from '../src/core/mapLanes';
+import { findOverlaps, openRanges, rangeKey, rangeOf } from '../src/core/overlap';
 import type { GraphData, RepoSnapshot } from '../src/core/types';
-import { Camera, MAX_KY, MIN_KY } from '../src/webview/map/camera';
-import { isRelease, truncate, wrap } from '../src/webview/map/render';
-import { periodsOf } from '../src/webview/map/timeline';
+import { keyOf } from '../src/webview/list/groups';
+import { Camera, MAX_COL, between } from '../src/webview/map/camera';
+import { ticks } from '../src/webview/map/overview';
+import { isRelease, perCard, wrap } from '../src/webview/map/render';
+import { branchRows, endsOf, isFinished, peopleRows } from '../src/webview/map/rows';
+import { cardNames, dayAt, pause, posAt, stretches, timeAxis, unitAt } from '../src/webview/map/time';
+import { fit } from '../src/webview/paint';
 
 const NOW = 1_800_000_000;
 const DAY = 86400;
@@ -25,7 +29,32 @@ function graph(spec: [string, string, number?][], refs: Record<string, string>, 
   return computeLayout(snap, 'r');
 }
 const at = (g: GraphData, name: string) => g.chains.findIndex((c) => c.name === name);
-const arrange = (g: GraphData, skip?: Set<number>, label?: (i: number) => number) => mapLanes(g, { states: branchStates(g, NOW), skip, label });
+
+const HIDE_NONE = new Set<number>();
+/** The map of a history: how wide everything is, and which row it gets. */
+function place(g: GraphData, skip: Set<number> = HIDE_NONE) {
+  const states = branchStates(g, NOW);
+  const axis = timeAxis(g, { skip, now: NOW });
+  const ends = endsOf(g);
+  return { axis, states, ends, ...branchRows(g, states, axis, ends, skip) };
+}
+
+/** Branches that fork and merge all over the place, a few commits a day. */
+function busy(count: number): GraphData {
+  let seed = 5;
+  const rnd = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+  const spec: [string, string, number][] = [['c0', '', count / 4]];
+  const tips = ['c0'];
+  for (let i = 1; i < count; i++) {
+    const k = rnd(tips.length);
+    const other = rnd(tips.length);
+    const merge = rnd(5) === 0 && other !== k;
+    spec.push([`c${i}`, merge ? `${tips[k]} ${tips[other]}` : tips[k], Math.floor((count - i) / 4)]);
+    if (rnd(6) === 0) tips.push(`c${i}`);
+    else tips[k] = `c${i}`;
+  }
+  return graph(spec, Object.fromEntries([...new Set(tips)].map((t, i) => [i ? `b${i}` : 'main', t])));
+}
 
 describe('branch states', () => {
   const g = graph(
@@ -71,14 +100,95 @@ describe('distance to main', () => {
   });
 });
 
+describe('time on the map', () => {
+  const g = busy(400);
+  const { axis } = place(g);
+
+  it('has every commit under its own day', () => {
+    g.commits.forEach((c, i) => {
+      const day = axis.days.find((d) => d.x0 <= axis.pos[i] && axis.pos[i] <= d.x1)!;
+      expect(keyOf(day.time, 'day')).toBe(keyOf(c.time, 'day'));
+      expect(i >= day.first && i <= day.last).toBe(true);
+    });
+    expect(axis.days.reduce((n, d) => n + d.count, 0)).toBe(400);
+  });
+
+  it('runs from old to new, with room for each commit of a branch', () => {
+    for (const e of g.edges) expect(axis.pos[e.c] - axis.pos[e.p]).toBeGreaterThanOrEqual(1);
+    const taken = new Set(g.commits.map((c, i) => `${c.chain} ${axis.pos[i]}`));
+    expect(taken.size).toBe(400);
+  });
+
+  it('squeezes the time nobody worked, but not to nothing', () => {
+    const gap = (days: number) => {
+      const { days: [a, b] } = place(graph([['a', '', days + 1], ['b', 'a', 0]], { main: 'b' })).axis;
+      return b.x0 - a.x1;
+    };
+    expect(gap(0)).toBe(0);
+    expect(gap(2)).toBeGreaterThan(gap(0));
+    expect(gap(30)).toBeGreaterThan(gap(2));
+    expect(gap(3000)).toBeLessThan(3);
+  });
+
+  it('leaves out hidden branches, and the days only they had', () => {
+    const h = graph([['a', '', 9], ['x', 'a', 5], ['b', 'a', 1]], { main: 'b', x: 'x' });
+    const { axis } = place(h, new Set([at(h, 'x')]));
+    expect(axis.days).toHaveLength(2);
+    expect(axis.pos.map((p) => Number(Number.isNaN(p)))).toEqual(Float64Array.of(0, 1, 0));
+  });
+
+  it('never puts two commits of one person on top of each other', () => {
+    // Two branches on the same day: next to each other as branches, one after the other for a person.
+    const h = graph([['a', ''], ['x', 'a'], ['y', 'a']], { main: 'a', x: 'x', y: 'y' });
+    const steps = (rowOf?: () => number) => new Set(timeAxis(h, { rowOf, now: NOW }).pos).size;
+    expect(steps()).toBe(2);
+    expect(steps(() => 0)).toBe(3);
+  });
+
+  it('knows the real day of each position, and back', () => {
+    for (let x = 0; x <= axis.length; x += axis.length / 97) expect(posAt(axis, dayAt(axis, x))).toBeCloseTo(x, 5);
+    const quiet = place(graph([['a', '', 101], ['b', 'a', 0]], { main: 'b' })).axis;
+    const middle = (quiet.days[0].x1 + quiet.days[1].x0) / 2;
+    expect(dayAt(quiet, middle) - keyOf(quiet.days[0].time, 'day')).toBeCloseTo(51);
+  });
+
+  it('goes from days to weeks, months and years while zooming out', () => {
+    const long = place(busy(4000)).axis;
+    const units = [30, 8, 1.6, 0.05].map((col) => unitAt(long, col));
+    expect(units).toEqual(['day', 'week', 'month', 'year']);
+    expect(stretches(long, 'year').reduce((n, s) => n + s.count, 0)).toBe(4000);
+  });
+
+  it('says less when there is less room', () => {
+    const noon = (month: number, day: number) => new Date(2026, month, day, 12).getTime() / 1000;
+    const now = noon(5, 20);
+    expect(cardNames(noon(4, 6), 'day', now)).toEqual(['Wednesday 6', 'Wed 6', '6']);
+    expect(cardNames(now, 'day', now)[0]).toBe('Today');
+    expect(cardNames(noon(4, 6), 'month', now)).toEqual(['May', 'May']);
+    expect(cardNames(noon(4, 6), 'year', now)).toEqual(['2026', '’26']);
+    expect(pause(noon(4, 6), noon(4, 7), false)).toBe('');
+    expect(pause(noon(4, 6), noon(4, 9), false)).toBe('2 days');
+    expect(pause(noon(1, 6), noon(4, 9), true)).toBe('3mo');
+  });
+
+  it('counts the commits of a row per card', () => {
+    const h = graph([['a', '', 3], ['b', 'a', 3], ['c', 'b', 1]], { main: 'c' });
+    const { axis } = place(h);
+    expect(perCard([0, 1, 2], axis.pos, axis.days).map((m) => m.commits)).toEqual([[0, 1], [2]]);
+  });
+});
+
 describe('rows on the map', () => {
-  it('puts merged branches above main and open ones below', () => {
-    const g = graph([['a', ''], ['x1', 'a'], ['m', 'a x1'], ['y1', 'm'], ['b', 'm']], { main: 'b', done: 'x1', open: 'y1' });
-    const { row, min, max } = arrange(g);
-    expect(row[at(g, 'main')]).toBe(0);
-    expect(row[at(g, 'done')]).toBe(-1);
-    expect(row[at(g, 'open')]).toBe(1);
-    expect([min, max]).toEqual([-1, 1]);
+  it('has finished work above main, open work below it, and quiet work at the bottom', () => {
+    const g = graph(
+      [['a', '', 60], ['q1', 'a', 50], ['x1', 'a', 9], ['m', 'a x1', 8], ['y1', 'm', 5], ['b', 'm', 4]],
+      { main: 'b', done: 'x1', open: 'y1', old: 'q1' },
+    );
+    const { y, named, quietAt } = place(g);
+    expect(y[at(g, 'done')]).toBeLessThan(y[at(g, 'main')]);
+    expect(named.map((i) => g.chains[i].name)).toEqual(['main', 'open', 'old']);
+    expect(quietAt).toBeGreaterThan(y[at(g, 'open')]);
+    expect(quietAt).toBeLessThan(y[at(g, 'old')]);
   });
 
   it('nests open branches, so none of their lines cross', () => {
@@ -86,86 +196,155 @@ describe('rows on the map', () => {
     const spec: [string, string][] = [['m0', '']];
     for (let i = 1; i <= 8; i++) spec.push([`m${i}`, `m${i - 1}`]);
     for (const k of [1, 3, 5, 7]) for (let j = k; j <= 9; j++) spec.push([`b${k}_${j}`, j === k ? `m${k}` : `b${k}_${j - 1}`]);
-    const g = graph(spec, { main: 'm8', b1: 'b1_9', b3: 'b3_9', b5: 'b5_9', b7: 'b7_9' });
-    const { row } = arrange(g);
-    expect(['b7', 'b5', 'b3', 'b1'].map((n) => row[at(g, n)])).toEqual([1, 2, 3, 4]);
+    const refs = { main: 'm8', b1: 'b1_9', b3: 'b3_9', b5: 'b5_9', b7: 'b7_9' };
+    const names = (g: GraphData) => place(g).named.map((i) => g.chains[i].name);
+    expect(names(graph(spec, refs))).toEqual(['main', 'b7', 'b5', 'b3', 'b1']);
+    // The one you are on is always next to main.
+    expect(names(graph(spec, refs, 'b3'))).toEqual(['main', 'b3', 'b7', 'b5', 'b1']);
   });
 
-  it('shares a row when there is room, but not when a name needs it', () => {
-    const spec: [string, string][] = [['m00', '']];
-    for (let i = 1; i <= 20; i++) spec.push([`m${String(i).padStart(2, '0')}`, `m${String(i - 1).padStart(2, '0')}`]);
-    spec.push(['x', 'm03'], ['y', 'm12']);
-    const g = graph(spec, { main: 'm20', x: 'x', y: 'y' });
-    const roomy = arrange(g);
-    expect(roomy.row[at(g, 'x')]).toBe(roomy.row[at(g, 'y')]);
-    expect(roomy.room[at(g, 'x')]).toBe(g.chains[at(g, 'y')].start - g.chains[at(g, 'x')].end);
-    const tight = arrange(g, undefined, () => 12);
-    expect(tight.row[at(g, 'x')]).not.toBe(tight.row[at(g, 'y')]);
+  it('puts a branch of a branch right below it, and what went into it on top of it', () => {
+    const g = graph(
+      [['a', ''], ['d1', 'a'], ['f1', 'd1'], ['d2', 'd1 f1'], ['s1', 'd2'], ['d3', 'd2'], ['b', 'a'], ['z1', 'b']],
+      { main: 'b', dev: 'd3', feat: 'f1', sub: 's1', last: 'z1' },
+    );
+    const { y, named } = place(g);
+    expect(named.map((i) => g.chains[i].name)).toEqual(['main', 'last', 'dev', 'sub']);
+    expect(y[at(g, 'feat')]).toBeGreaterThan(y[at(g, 'last')]);
+    expect(y[at(g, 'feat')]).toBeLessThan(y[at(g, 'dev')]);
   });
 
   it('never puts two branches on top of each other', () => {
-    let seed = 5;
-    const rnd = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
-    const spec: [string, string][] = [['c0', '']];
-    const tips = ['c0'];
-    for (let i = 1; i < 400; i++) {
-      const k = rnd(tips.length);
-      const other = rnd(tips.length);
-      const merge = rnd(5) === 0 && other !== k;
-      spec.push([`c${i}`, merge ? `${tips[k]} ${tips[other]}` : tips[k]]);
-      if (rnd(6) === 0) tips.push(`c${i}`);
-      else tips[k] = `c${i}`;
-    }
-    const g = graph(spec, Object.fromEntries([...new Set(tips)].map((t, i) => [i ? `b${i}` : 'main', t])));
-    const { row } = arrange(g);
-    g.chains.forEach((a, i) => {
-      expect(row[i] === 0).toBe(a.isMain);
-      g.chains.slice(i + 1).forEach((b, k) => {
-        if (row[i] === row[i + 1 + k]) expect(a.end < b.start || b.end < a.start).toBe(true);
-      });
+    const g = busy(400);
+    const { y, axis, states, ends } = place(g);
+    const span = (i: number) => {
+      const { first, tip } = g.chains[i];
+      return [ends.from[i] < 0 ? axis.pos[first] : axis.pos[ends.from[i]], isFinished(states[i]) ? (ends.into[i] < 0 ? axis.pos[tip] : axis.pos[ends.into[i]]) : Infinity];
+    };
+    expect(states.filter(isFinished).length).toBeGreaterThan(5);
+    g.chains.forEach((_, i) => {
+      expect(y[i]).toBeGreaterThan(0);
+      for (let k = i + 1; k < g.chains.length; k++) {
+        if (y[i] !== y[k]) continue;
+        const [a, b] = [span(i), span(k)];
+        expect(a[1] <= b[0] || b[1] <= a[0]).toBe(true);
+      }
     });
   });
 
   it('closes the gap when branches are hidden', () => {
     const g = graph([['a', ''], ['x1', 'a'], ['y1', 'a'], ['b', 'a']], { main: 'b', x: 'x1', y: 'y1' });
-    expect(arrange(g).max).toBe(2);
-    const { row, max } = arrange(g, new Set([at(g, 'x')]));
-    expect(max).toBe(1);
-    expect(row[at(g, 'y')]).toBe(1);
+    const all = place(g);
+    const [, first, second] = all.named;
+    const less = place(g, new Set([first]));
+    expect(less.height).toBe(all.height - all.rowH);
+    expect(less.y[second]).toBe(all.y[first]);
+    expect(less.y[first]).toBeNaN();
   });
 
-  it('manages without commits, and without main', () => {
-    expect(mapLanes(graph([], {}), { states: [] })).toMatchObject({ min: 0, max: 0 });
+  it('manages without commits, and gives people a row in the order they come', () => {
+    expect(place(graph([], {}))).toMatchObject({ named: [], quietAt: -1 });
+    const { y, rowH } = peopleRows(3);
+    expect(y[2] - y[1]).toBe(rowH);
   });
 });
 
 describe('zooming', () => {
-  it('keeps the point under the mouse still, and rows readable', () => {
+  it('keeps the time under the mouse still, and stops when messages fit', () => {
     const cam = new Camera();
-    cam.set({ kx: 1, ky: 1, tx: 120, ty: 80 });
+    cam.set({ col: 10, tx: 120, top: 80 });
     for (const f of [0.01, 3, 40, 200]) {
-      const world = [(300 - cam.tx) / cam.kx, (200 - cam.ty) / cam.ky];
-      cam.set(cam.zoomedAt(300, 200, f));
-      expect(world[0] * cam.kx + cam.tx).toBeCloseTo(300);
-      expect(world[1] * cam.ky + cam.ty).toBeCloseTo(200);
-      expect(cam.ky).toBeGreaterThanOrEqual(MIN_KY);
-      expect(cam.ky).toBeLessThanOrEqual(MAX_KY);
+      const step = (300 - cam.tx) / cam.col;
+      cam.set(cam.zoomedAt(300, f, 0.5));
+      expect(step * cam.col + cam.tx).toBeCloseTo(300);
+      expect(cam.col).toBeGreaterThanOrEqual(0.5);
+      expect(cam.col).toBeLessThanOrEqual(MAX_COL);
+      expect(cam.top).toBe(80);
     }
   });
 
-  it('ends where it began after zooming out and back in', () => {
+  it('ends where it began after zooming in and back out', () => {
     const cam = new Camera();
-    for (let i = 0; i < 40; i++) cam.set(cam.zoomedAt(300, 200, 0.9));
-    expect(cam.ky).toBeCloseTo(MIN_KY);
-    for (let i = 0; i < 40; i++) cam.set(cam.zoomedAt(300, 200, 1 / 0.9));
-    expect(cam.kx).toBeCloseTo(1);
-    expect(cam.ky).toBeCloseTo(1);
+    cam.set({ col: 10, tx: 120, top: 0 });
+    for (let i = 0; i < 10; i++) cam.set(cam.zoomedAt(300, 1.2, 0.5));
+    for (let i = 0; i < 10; i++) cam.set(cam.zoomedAt(300, 1 / 1.2, 0.5));
+    expect(cam.col).toBeCloseTo(10);
+    expect(cam.tx).toBeCloseTo(120);
   });
 
-  it('stretches time without moving the rows', () => {
+  it('keeps one point still on the way', () => {
+    const from = { col: 4, tx: 100, top: 0 };
     const cam = new Camera();
-    cam.set({ kx: 1, ky: 1.2, tx: 50, ty: 80 });
-    expect(cam.stretchedAt(300, 2)).toEqual({ kx: 2, ky: 1.2, tx: -200, ty: 80 });
+    cam.set(from);
+    const to = cam.zoomedAt(250, 8, 1);
+    const step = (250 - from.tx) / from.col;
+    for (const p of [0, 0.3, 0.8, 1]) {
+      const v = between(from, to, p);
+      expect(step * v.col + v.tx).toBeCloseTo(250);
+    }
+    expect(between(from, { ...from, tx: 300 }, 0.5).tx).toBe(200);
+  });
+});
+
+describe('dates below all of history', () => {
+  const day = (y: number, m: number, d: number) => Date.UTC(y, m, d) / 86_400_000;
+
+  it('are as far apart as they need to be', () => {
+    const years = ticks(day(2015, 3, 1), day(2026, 3, 1), 0.2);
+    expect(years.map((t) => t.text).every((t) => /^20\d\d$/.test(t))).toBe(true);
+    expect(years.map((t) => t.day)).toContain(day(2020, 0, 1));
+    const weeks = ticks(day(2026, 2, 1), day(2026, 3, 20), 12);
+    expect(weeks.length).toBeGreaterThan(2);
+    expect(weeks.every((t) => t.day >= day(2026, 2, 1) && t.day <= day(2026, 3, 20))).toBe(true);
+  });
+});
+
+describe('branches that change the same files', () => {
+  const g = graph(
+    [['a', ''], ['m', 'a'], ['x1', 'a'], ['y1', 'm'], ['z1', 'y1'], ['y2', 'y1'], ['d1', 'a'], ['m2', 'm d1'], ['old', 'a', 80]],
+    { main: 'm2', x: 'x1', y: 'y2', z: 'z1', done: 'd1', quiet: 'old' },
+  );
+  const id = (hash: string) => g.commits.findIndex((c) => c.hash === hash);
+  const states = branchStates(g, NOW);
+  const range = (name: string) => rangeOf(g, at(g, name))!;
+
+  it('finds where two branches split', () => {
+    expect(mergeBase(g, id('m2'), id('x1'))).toBe(id('a'));
+    expect(mergeBase(g, id('z1'), id('y2'))).toBe(id('y1'));
+    expect(mergeBase(g, id('z1'), id('x1'))).toBe(id('a'));
+    const apart = graph([['a', ''], ['p', '']], { main: 'a', pages: 'p' });
+    expect(mergeBase(apart, 0, 1)).toBe(-1);
+  });
+
+  it('looks at what each branch did since it left main', () => {
+    expect(range('y')).toMatchObject({ from: 'm', to: 'y2' });
+    expect(rangeOf(g, at(g, 'main'))).toBeNull();
+    // Main has all of it by now. Compared with main before the merge, it's what it added.
+    expect(rangeOf(g, at(g, 'done'))).toBeNull();
+    expect(rangeOf(g, at(g, 'done'), id('m'))).toMatchObject({ from: 'a', to: 'd1' });
+  });
+
+  it('asks for open work, and for a quiet branch only when you look at it', () => {
+    const names = (also: number) => openRanges(g, states, also).map((r) => g.chains[r.chain].name).sort();
+    expect(names(-1)).toEqual(['x', 'y', 'z']);
+    expect(names(at(g, 'quiet'))).toEqual(['quiet', 'x', 'y', 'z']);
+  });
+
+  it('says which files, but not for branches on top of each other', () => {
+    const ranges = openRanges(g, states, -1);
+    const files = new Map([
+      [rangeKey(range('x')), ['src/a.ts', 'src/b.ts', 'package-lock.json']],
+      [rangeKey(range('y')), ['src/a.ts', 'package-lock.json']],
+      [rangeKey(range('z')), ['src/b.ts', 'src/a.ts', 'package-lock.json']],
+    ]);
+    const found = findOverlaps(g, ranges, files);
+    expect(found.get(at(g, 'x'))).toEqual([
+      { chain: at(g, 'z'), name: 'z', files: ['src/a.ts', 'src/b.ts'] },
+      { chain: at(g, 'y'), name: 'y', files: ['src/a.ts'] },
+    ]);
+    // z started from y, so of course they have files in common.
+    expect(found.get(at(g, 'y'))!.map((o) => o.name)).toEqual(['x']);
+    expect(findOverlaps(g, ranges, new Map()).size).toBe(0);
   });
 });
 
@@ -176,19 +355,13 @@ describe('text on the map', () => {
   it('breaks messages between words and shortens what is left', () => {
     expect(wrap(ctx, 'Fix the login page on phones', 12, 3)).toEqual(['Fix the', 'login page', 'on phones']);
     expect(wrap(ctx, 'Fix the login page on phones', 12, 2)).toEqual(['Fix the', 'login page…']);
-    expect(wrap(ctx, 'Internationalization', 8, 2)).toEqual(['Interna…']);
+    expect(wrap(ctx, 'Internationalization', 9, 2)).toEqual(['Internat…']);
     expect(wrap(ctx, '', 8, 2)).toEqual([]);
-    expect(truncate(ctx, 'feat/login', 6)).toBe('feat/…');
+    expect(fit(ctx, 'feature/login', 9)).toBe('feature/…');
   });
 
   it('knows full versions from previews', () => {
     expect(['v1.2.0', '2.0', 'release-3.1'].map(isRelease)).toEqual([true, true, true]);
     expect(['v1.2.0-canary.3', 'nightly', 'v2.0.0-rc1'].map(isRelease)).toEqual([false, false, false]);
-  });
-
-  it('groups commits by day, newest first', () => {
-    const noon = (day: number) => new Date(2024, 0, day, 12).getTime() / 1000;
-    expect(periodsOf([noon(1), noon(1), noon(3), noon(4)], 'day').map(({ hi, lo }) => [hi, lo])).toEqual([[3, 3], [2, 2], [1, 0]]);
-    expect(periodsOf([noon(1), noon(1), noon(3), noon(4)], 'month')).toHaveLength(1);
   });
 });

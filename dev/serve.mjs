@@ -20,7 +20,7 @@ const defaultRepo = openRepo(git, process.argv[2] ?? join(here, 'test-repo'), jo
 const coreOut = join(here, '.cache', 'core.cjs');
 await esbuild.build({
   stdin: {
-    contents: `export { isPartialClone, readAreas, readSizes, readSnapshot, readCommitDetails, readCompare, readMe, readNewSince, readRemotes, readStats, readTips, runGit } from './src/git/repoReader'; export { PullCommitReader, fetchPulls, pickGitHubRemote, pickPullsRepo } from './src/git/github'; export { AvatarResolver } from './src/git/avatars'; export { arrive, see } from './src/core/visits';`,
+    contents: `export { isPartialClone, readAreas, readSizes, readSnapshot, readCommitDetails, readCompare, readMe, readNewSince, readRemotes, readStats, readTips, readTouched, runGit } from './src/git/repoReader'; export { PullCommitReader, fetchPulls, pickGitHubRemote, pickPullsRepo } from './src/git/github'; export { AvatarResolver } from './src/git/avatars'; export { arrive, see } from './src/core/visits';`,
     resolveDir: root,
     loader: 'ts',
   },
@@ -97,6 +97,10 @@ createServer(async (req, res) => {
     if (url.pathname === '/stats') {
       const { hashes } = await readBody(req);
       return send(res, 200, 'application/json', JSON.stringify(await core.readStats(git, repo, hashes ?? [])));
+    }
+    if (url.pathname === '/touched') {
+      const { ranges } = await readBody(req);
+      return send(res, 200, 'application/json', JSON.stringify({ files: await core.readTouched(git, repo, ranges ?? []) }));
     }
     if (url.pathname === '/areas') {
       const { hashes } = await readBody(req);

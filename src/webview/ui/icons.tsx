@@ -11,7 +11,6 @@ const paths: Record<string, JSX.Element> = {
   plus: <path d="M8 3v10M3 8h10" />,
   minus: <path d="M3 8h10" />,
   fit: <path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4" />,
-  fitTime: <path d="M2 8h12M4.5 5.5 2 8l2.5 2.5M11.5 5.5 14 8l-2.5 2.5" />,
   target: (
     <>
       <circle cx="8" cy="8" r="3" />
@@ -57,11 +56,10 @@ const paths: Record<string, JSX.Element> = {
       <path d="M6.3 6.3a1.8 1.8 0 1 1 2.5 1.6c-.5.3-.8.6-.8 1.1v.4M8 11.3v.2" />
     </>
   ),
-  scissors: (
+  overlap: (
     <>
-      <circle cx="4" cy="4.5" r="2" />
-      <circle cx="4" cy="11.5" r="2" />
-      <path d="M5.7 5.6 14 12M5.7 10.4 14 4" />
+      <circle cx="6" cy="8" r="4.2" />
+      <circle cx="10" cy="8" r="4.2" />
     </>
   ),
   fade: (

@@ -87,7 +87,7 @@
     postMessage: async (m) => {
       if (m.type === 'savePrefs') keep('gg-prefs', m.prefs);
       if (m.type === 'saveRepoSettings') keep('gg-repo:' + m.root, m.settings);
-      if (m.type === 'areas' || m.type === 'sizes' || m.type === 'pullCommits') {
+      if (m.type === 'areas' || m.type === 'sizes' || m.type === 'pullCommits' || m.type === 'touched') {
         const r = await fetch('/' + m.type + '?' + q({}), { method: 'POST', body: JSON.stringify(m) });
         if (r.ok) toWebview({ type: m.type, ...(await r.json()) });
       }

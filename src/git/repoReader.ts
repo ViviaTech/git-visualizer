@@ -137,6 +137,28 @@ export async function readCompare(gitPath: string, cwd: string, from: string, to
   return { from, to, files: parseNumstatZ(out) };
 }
 
+/** At most this many files per branch, and this many branches at once. */
+const TOUCHED_FILES = 3000;
+const TOUCHED_RANGES = 40;
+
+/**
+ * The files that each range of commits changed, per "from..to". Only names, so it's quick and
+ * works offline. A range that can't be read is left out.
+ */
+export async function readTouched(gitPath: string, cwd: string, ranges: { from: string; to: string }[]): Promise<Record<string, string[]>> {
+  const found: Record<string, string[]> = {};
+  const todo = ranges.filter((r) => HASH.test(r.from) && HASH.test(r.to)).slice(0, TOUCHED_RANGES);
+  const next = async (): Promise<void> => {
+    for (let r = todo.shift(); r; r = todo.shift()) {
+      const out = await tryGit(gitPath, cwd, ['diff', '--name-only', '--no-renames', '-z', r.from, r.to, '--']);
+      if (out !== null) found[`${r.from}..${r.to}`] = out.split('\0').filter(Boolean).slice(0, TOUCHED_FILES);
+    }
+  };
+  // A few at a time, so other work isn't held up.
+  await Promise.all([next(), next(), next(), next()]);
+  return found;
+}
+
 /** Your name and email from git config, or null when they are not set. */
 export async function readMe(gitPath: string, cwd: string): Promise<Me | null> {
   const [name, email] = await Promise.all([

@@ -74,6 +74,7 @@ vi.mock('../src/git/repoReader', async (original) => {
     readNewSince: (_: string, __: string, seen: string[], tips: string[]) => Promise.resolve(tips.filter((t) => !seen.includes(t))),
     readRemotes: () => Promise.resolve([{ name: 'origin', url: 'https://github.com/o/r.git' }]),
     readCommitDetails: (_: string, __: string, hash: string) => (git.fail ? Promise.reject(new Error('bad object')) : Promise.resolve({ hash, message: 'm', files: [] })),
+    readTouched: (_: string, __: string, ranges: { from: string; to: string }[]) => (git.fail ? Promise.reject(new Error('bad object')) : Promise.resolve(Object.fromEntries(ranges.map((r) => [`${r.from}..${r.to}`, ['a.ts']])))),
   };
 });
 import { GraphPanel } from '../src/vscode/graphPanel';
@@ -161,6 +162,20 @@ describe('GraphPanel', () => {
     send({ type: 'details', hash: 'abcdef1' });
     await settle();
     expect(got('details')).toHaveLength(1);
+  });
+
+  it('tells which files branches changed, and stays quiet when that fails', async () => {
+    open();
+    send({ type: 'ready' });
+    await settle();
+    send({ type: 'touched', ranges: [{ from: 'aaaaaaa', to: 'bbbbbbb' }] });
+    await settle();
+    expect(got('touched')).toEqual([{ type: 'touched', files: { 'aaaaaaa..bbbbbbb': ['a.ts'] } }]);
+    git.fail = true;
+    send({ type: 'touched', ranges: [{ from: 'aaaaaaa', to: 'ccccccc' }] });
+    await settle();
+    expect(got('touched')).toHaveLength(1);
+    expect(fake.errors).toEqual([]);
   });
 
   it('sends nothing to GitHub when photos and pull requests are off', async () => {

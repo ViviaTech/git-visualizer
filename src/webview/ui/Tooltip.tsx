@@ -21,7 +21,8 @@ export function Tooltip({ hover, graph, model, fresh, matched }: Props) {
     const el = box.current;
     const stage = el?.parentElement;
     if (!el || !stage) return;
-    const x = Math.max(6, Math.min(hover.x + 16, stage.clientWidth - el.offsetWidth - 8));
+    const left = hover.kind === 'branch' && hover.left;
+    const x = Math.max(6, Math.min(left ? hover.x - el.offsetWidth - 8 : hover.x + 16, stage.clientWidth - el.offsetWidth - 8));
     const below = hover.y + 18;
     const y = below + el.offsetHeight + 8 > stage.clientHeight ? Math.max(6, hover.y - el.offsetHeight - 12) : below;
     el.style.transform = `translate(${x}px, ${y}px)`;
@@ -52,13 +53,6 @@ function describe(hover: Exclude<Hover, { kind: 'branch' }>, graph: GraphData, c
     const about = [c.author, relTime(c.time), graph.chains[c.chain].name, ...tags.slice(0, 3)];
     if (fresh?.[hover.index]) about.push('new since your last visit');
     return { title: c.subject || '(no message)', meta: about.join(' · '), color: colors[c.chain] };
-  }
-  if (hover.kind === 'stub') {
-    const s = hover.stub;
-    const name = graph.chains[s.chain].name;
-    const title = s.kind === 'merge' ? `${name} was merged` : s.kind === 'mergeEnd' ? `Merge of ${name}` : s.kind === 'fork' ? `${name} started here` : `Start of ${name}`;
-    const where = s.kind === 'merge' || s.kind === 'forkEnd' ? 'Continues' : 'Comes from';
-    return { title, meta: `${where} ${relTime(graph.commits[s.target].time)} · click to jump there`, color: colors[s.chain] };
   }
   if (hover.kind === 'note') return { title: hover.title, meta: hover.meta };
   if (hover.kind === 'moon') return { title: hover.commit.subject || '(no message)', meta: `${hover.commit.author} · ${relTime(hover.commit.time)} · click to open on GitHub` };

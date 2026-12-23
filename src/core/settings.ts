@@ -2,7 +2,6 @@
 
 /** The same in every repository. Kept by VS Code for this computer. */
 export interface Preferences {
-  shorten: boolean;
   dimMerged: boolean;
   sidebar: boolean;
   /** Width of the branch list, in pixels. */
@@ -13,8 +12,10 @@ export interface Preferences {
   view: 'list' | 'map' | 'galaxy';
   /** The person has moved around the galaxy, so it no longer explains how. */
   galaxyKnown: boolean;
-  /** Kinds of branches left off the map: 'active', 'quiet' or 'merged'. */
+  /** Kinds of branches left off the map: 'quiet' or 'merged'. */
   mapOff: string[];
+  /** What has a row on the map: every branch, or everybody who committed. */
+  mapRows: 'branches' | 'people';
   /** What the colour of a pull request's star means. */
   starColor: 'folder' | 'author';
 }
@@ -38,7 +39,6 @@ export interface SavedSettings {
 }
 
 export const DEFAULT_PREFS: Preferences = {
-  shorten: true,
   dimMerged: true,
   sidebar: true,
   sideWidth: 288,
@@ -46,6 +46,7 @@ export const DEFAULT_PREFS: Preferences = {
   view: 'list',
   galaxyKnown: false,
   mapOff: [],
+  mapRows: 'branches',
   starColor: 'folder',
 };
 export const DEFAULT_REPO: RepoSettings = { hidden: [], author: null };

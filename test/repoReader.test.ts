@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { isPartialClone, readAreas, readNewSince, readRefs, readSizes, readSnapshot, readStats, readTips, refKey, runGit } from '../src/git/repoReader';
+import { isPartialClone, readAreas, readNewSince, readRefs, readSizes, readSnapshot, readStats, readTips, readTouched, refKey, runGit } from '../src/git/repoReader';
 
 let dir = '';
 const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8' });
@@ -44,6 +44,18 @@ describe('reading a repository', () => {
     // The list shows every line, lock files too.
     expect(await readStats('git', dir, [first, second])).toEqual({ [first]: [8, 0], [second]: [1, 0] });
     expect(await readAreas('git', dir, ['--all'])).toEqual({});
+  });
+
+  it('lists the files a branch changed, also with odd names', async () => {
+    git('switch', '-q', '-c', 'side', first);
+    write('src/app/ção.ts', 'y\n');
+    git('mv', 'src/app/a.ts', 'src/app/two words.ts');
+    const side = commit('Move things');
+    git('switch', '-q', 'main');
+    git('branch', '-q', '-D', 'side');
+    expect(await readTouched('git', dir, [{ from: first, to: side }])).toEqual({ [`${first}..${side}`]: ['src/app/a.ts', 'src/app/two words.ts', 'src/app/ção.ts'] });
+    // What git can't find is left out, and options are never passed on.
+    expect(await readTouched('git', dir, [{ from: first, to: 'f'.repeat(40) }, { from: '--output=x', to: side }])).toEqual({});
   });
 
   it('knows a partial clone from a full one', async () => {

@@ -30,8 +30,9 @@ const WORDS = 'login dark-mode payments profile notifications search cache api-v
 const VERBS = ['Add', 'Fix', 'Improve', 'Remove', 'Update', 'Simplify', 'Test', 'Tweak', 'Clean up', 'Speed up'];
 const NOUNS = ['validation', 'layout', 'styles', 'icons', 'copy', 'tests', 'cache', 'routes', 'types', 'animation', 'errors', 'buttons', 'scroll', 'colours', 'config'];
 
-const T0 = 1_700_000_000;
 const SPAN = 900; // time units; one unit = 2 hours
+// It ends now, so there is work in progress to look at.
+const T0 = Math.floor(Date.now() / 1000) - SPAN * 7200;
 const at = (t) => T0 + Math.round(t * 7200);
 
 // --- Plan the history -----------------------------------------------------------
@@ -65,12 +66,15 @@ const data = (s) => `data ${Buffer.byteLength(s)}\n${s}\n`;
 const who = (name, t) => `${name} <${name.split(' ')[0].toLowerCase()}@example.com> ${at(t)} +0000`;
 function commit(ref, author, t, msg, from, merge) {
   mark++;
+  // Branches mostly keep to their own folder, but now and then two of them change the same file.
+  const n = fileNo++;
+  const folder = ref.startsWith('refs/heads/main') || n % 7 === 0 ? 'src' : `src/${ref.split('/').pop()}`;
   const content = `${msg}\n${mark}\n`;
   out.push(
     `commit ${ref}\nmark :${mark}\nauthor ${who(author, t)}\ncommitter ${who(author, t)}\n${data(msg)}` +
       (from ? `from :${from}\n` : '') +
       (merge ? `merge :${merge}\n` : '') +
-      `M 100644 inline src/file${fileNo++ % 40}.ts\n${data(content)}\n`,
+      `M 100644 inline ${folder}/file${n % 40}.ts\n${data(content)}\n`,
   );
   return mark;
 }

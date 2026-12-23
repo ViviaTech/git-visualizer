@@ -1,96 +1,79 @@
-/**
- * Pan and zoom, like a chart with two axes.
- *
- * - `kx` scales time. Zooming is mostly about time: it goes from years on one
- *   screen to a few commits.
- * - `ky` scales the rows. It follows along slowly and stays in a small range,
- *   so names never get too small to read or needlessly far apart.
- */
+/** Which part of the history shows. Zooming only stretches time: rows keep their height, so names stay readable. */
 
 export interface View {
-  kx: number;
-  ky: number;
+  /** Pixels per step of time. */
+  col: number;
+  /** Screen x of the very first step. */
   tx: number;
-  ty: number;
+  /** How far the rows are scrolled. */
+  top: number;
 }
 
-export const MIN_KX = 0.004;
-export const MAX_KX = 8;
-export const MIN_KY = 0.42;
-export const MAX_KY = 1.7;
+/** So close, there is room for whole messages. */
+export const MAX_COL = 150;
 
-const between = (lo: number, x: number, hi: number) => Math.max(lo, Math.min(hi, x));
-/** How far apart rows are at a time scale. Zooming out and back in must end where it began, so this has the limits built in. */
-const rowsAt = (kx: number) => between(MIN_KY, Math.pow(kx, 0.4), MAX_KY);
+const ease = (t: number) => 1 - (1 - t) ** 3;
+
+/** The view a part `p` of the way. One point of the history stays still on screen, so a zoom is only a zoom. */
+export function between(a: View, b: View, p: number): View {
+  const top = a.top + (b.top - a.top) * p;
+  if (Math.abs(Math.log(b.col / a.col)) < 1e-3) return { col: b.col, tx: a.tx + (b.tx - a.tx) * p, top };
+  const col = a.col * (b.col / a.col) ** p;
+  const still = (b.tx - a.tx) / (a.col - b.col);
+  return { col, tx: a.tx + still * (a.col - col), top };
+}
 
 export class Camera implements View {
-  kx = 1;
-  ky = 1;
+  col = 24;
   tx = 0;
-  ty = 0;
-  private anim: { from: View; to: View; t0: number; ms: number } | null = null;
+  top = 0;
+  private flight: { from: View; to: View; t0: number; ms: number } | null = null;
 
-  snapshot(): View {
-    return { kx: this.kx, ky: this.ky, tx: this.tx, ty: this.ty };
+  get flying(): boolean {
+    return !!this.flight;
+  }
+
+  /** Where it is going, or is. */
+  get goal(): View {
+    return this.flight?.to ?? this.view;
+  }
+
+  get view(): View {
+    return { col: this.col, tx: this.tx, top: this.top };
   }
 
   set(v: View): void {
-    this.anim = null;
-    this.kx = v.kx;
-    this.ky = v.ky;
-    this.tx = v.tx;
-    this.ty = v.ty;
+    this.flight = null;
+    Object.assign(this, { col: v.col, tx: v.tx, top: v.top });
   }
 
-  get flying(): boolean {
-    return !!this.anim;
+  fly(to: View, now: number, instant: boolean): void {
+    if (instant) return this.set(to);
+    const from = this.view;
+    const far = Math.abs(Math.log2(to.col / from.col)) * 90 + Math.min(200, Math.abs(to.tx - from.tx) / 10);
+    this.flight = { from, to, t0: now, ms: 240 + Math.min(260, far) };
   }
 
   stop(): void {
-    this.anim = null;
+    this.flight = null;
   }
 
-  fly(to: View, now: number, reducedMotion: boolean): void {
-    if (reducedMotion) this.set(to);
-    else this.anim = { from: this.snapshot(), to, t0: now, ms: 450 };
-  }
-
-  /** Advances a running animation. Returns true while still moving. */
+  /** Moves a step further. Returns true while there is more to go. */
   step(now: number): boolean {
-    const a = this.anim;
-    if (!a) return false;
-    const p = Math.max(0, Math.min(1, (now - a.t0) / a.ms));
+    const f = this.flight;
+    if (!f) return false;
+    const p = Math.max(0, Math.min(1, (now - f.t0) / f.ms));
     if (p >= 1) {
-      this.set(a.to);
+      this.set(f.to);
       return false;
     }
-    const e = 1 - Math.pow(1 - p, 3);
-    const logLerp = (x: number, y: number) => Math.exp(Math.log(x) + (Math.log(y) - Math.log(x)) * e);
-    const lerp = (x: number, y: number) => x + (y - x) * e;
-    // Move the world point at the screen origin in a straight line while zooming.
-    const wx = lerp(-a.from.tx / a.from.kx, -a.to.tx / a.to.kx);
-    const wy = lerp(-a.from.ty / a.from.ky, -a.to.ty / a.to.ky);
-    this.kx = logLerp(a.from.kx, a.to.kx);
-    this.ky = logLerp(a.from.ky, a.to.ky);
-    this.tx = -wx * this.kx;
-    this.ty = -wy * this.ky;
+    Object.assign(this, between(f.from, f.to, ease(p)));
     return true;
   }
 
-  /** A view where world point (x, y) sits at screen point (sx, sy). */
-  viewAt(x: number, y: number, kx: number, ky: number, sx: number, sy: number): View {
-    const v = { kx: between(MIN_KX, kx, MAX_KX), ky: between(MIN_KY, ky, MAX_KY) };
-    return { ...v, tx: sx - x * v.kx, ty: sy - y * v.ky };
-  }
-
-  /** Zooms by f, keeping the screen point (px, py) still. */
-  zoomedAt(px: number, py: number, f: number): View {
-    const kx = between(MIN_KX, this.kx * f, MAX_KX);
-    return this.viewAt((px - this.tx) / this.kx, (py - this.ty) / this.ky, kx, (this.ky * rowsAt(kx)) / rowsAt(this.kx), px, py);
-  }
-
-  /** Stretches time only by f, keeping screen x = px still. */
-  stretchedAt(px: number, f: number): View {
-    return this.viewAt((px - this.tx) / this.kx, 0, this.kx * f, this.ky, px, this.ty);
+  /** The view after zooming by `f`, with the time under screen x kept in place. */
+  zoomedAt(x: number, f: number, min: number): View {
+    const col = Math.max(min, Math.min(Math.max(min, MAX_COL), this.col * f));
+    return { col, tx: x - ((x - this.tx) / this.col) * col, top: this.top };
   }
 }

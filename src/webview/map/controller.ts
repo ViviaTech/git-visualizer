@@ -1,34 +1,47 @@
 /**
- * Owns the canvas: input, camera, frame loop. The Preact UI drives it through
- * a few methods and hears back through callbacks, so map drawing never goes
- * through React's render cycle.
+ * Owns the map: input, camera, frame loop. The Preact UI drives it through a few
+ * methods and hears back through callbacks, so drawing never goes through its
+ * render cycle.
+ *
+ * It fills its host with a canvas and, on top of that at the right edge, the names
+ * the branches end at. The overview under the map belongs to it too.
  */
+import type { Overlap } from '../../core/overlap';
 import type { AvatarRequest, PullCommit } from '../../core/types';
-import { Camera, type View } from './camera';
-import { Minimap } from './minimap';
-import { COL_W, ROW_OPEN, arrange, recolor, type Model } from './model';
+import { plural, relTime } from '../ui/format';
+import type { Person } from '../ui/People';
+import { Camera, MAX_COL, type View } from './camera';
+import { recolor, type Model } from './model';
+import { Names, namesOf, type Kind } from './names';
+import { Overview } from './overview';
 import { Photos } from './photos';
-import { MESSAGES_AT, drawFrame, headerHeight, pickBranch, pickCommit, type FrameResult, type Rect, type Stub } from './render';
+import { HEAD_H, NOW_W, Painter, STRIP_H, WORK_W, type Bead, type Hits, type Lanes, type MapState, type Rect } from './render';
+import { branchRows, isFinished, peopleRows } from './rows';
 import { readTheme, type Theme } from './theme';
-import { TIMELINE_H } from './timeline';
+import { OVER, dayAt, firstAfter, posAt, stretches, timeAxis, type Stretch, type TimeAxis } from './time';
 
-/** Radius of the glow element in the stylesheet, in pixels. */
-const GLOW_R = 12;
-/** The legend lies over the bottom of the map. */
-const FOOT_H = 52;
-/** Room for the names in front of the newest commits. */
-const NAMES_W = 270;
-/** How close a short history gets when all of it is shown. */
-const MAX_FIT = 5;
-/** How long branches take to move to another row. */
-const MOVE_MS = 280;
+export type { MapState } from './render';
+
+/** Space on the left of the oldest commit, and right of the names. */
+const LEFT = 10;
+const RIGHT = 8;
+/** How wide the names are, at least and at most. */
+const NAMES_MIN = 124;
+const NAMES_MAX = 244;
+/** Pixels per step when the map opens: close enough for faces. */
+const START_COL = 30;
+/** How close a short history gets when all of it shows. */
+const MAX_FIT = 96;
+/** People with a row of their own. The others share the last one. */
+export const MOST_PEOPLE = 150;
 
 const inside = (r: Rect, x: number, y: number) => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
 
 export type Hover =
   | { kind: 'commit'; index: number; x: number; y: number }
-  | { kind: 'branch'; index: number; x: number; y: number }
-  | { kind: 'stub'; stub: Stub; x: number; y: number }
+  /** `left` puts it on the left of x, so it doesn't cover the names. */
+  | { kind: 'branch'; index: number; x: number; y: number; left?: boolean }
   | { kind: 'moon'; commit: PullCommit; x: number; y: number }
   | { kind: 'work'; x: number; y: number }
   /** A short text of its own. */
@@ -50,87 +63,132 @@ export interface MapCallbacks {
 export interface FlatMapCallbacks extends MapCallbacks {
   /** Photos of people on screen that weren't asked for yet. */
   onNeedPhotos(people: AvatarRequest[]): void;
+  /** Show only this person's commits, or everyone's again. */
+  onPerson(key: string | null): void;
+  /** Show or hide a kind of branch. */
+  onKind(kind: Kind): void;
   personKey(name: string, email: string): string;
 }
 
-export interface MapState {
-  focus: number;
-  selected: number;
-  hidden: Set<number>;
-  dimMerged: boolean;
-  uncommitted: number;
-  compare: number;
-  authorMask: Uint8Array | null;
-  /** 1 for commits that are new since the last visit. */
-  fresh: Uint8Array | null;
-  chainMask: Uint8Array | null;
-  pulls: Map<number, number>;
+export interface FlatMapState extends MapState {
+  /** A row for each person instead of each branch. */
+  byPeople: boolean;
+  /** Who committed most comes first. */
+  people: Person[];
+  /** Whose commits show, or null for everyone's. */
+  author: string | null;
+  /** Kinds of branches that are off. */
+  off: string[];
+  /** For each branch, the others that changed the same files. */
+  overlaps: ReadonlyMap<number, Overlap[]>;
 }
+
+const EMPTY: FlatMapState = {
+  focus: -1,
+  selected: -1,
+  compare: -1,
+  hidden: new Set(),
+  dimMerged: true,
+  uncommitted: 0,
+  authorMask: null,
+  chainMask: null,
+  fresh: null,
+  pulls: new Map(),
+  byPeople: false,
+  people: [],
+  author: null,
+  off: [],
+  overlaps: new Map(),
+};
+const NOTHING = { row: -1, commit: -1, card: -1 };
+type Who = Map<string, { name: string; count: number }>;
 
 export class MapController {
   readonly cam = new Camera();
-  private ctx: CanvasRenderingContext2D;
-  private minimap: Minimap;
+  private readonly canvas = document.createElement('canvas');
+  private readonly ctx = this.canvas.getContext('2d')!;
+  private readonly painter = new Painter(this.ctx);
+  private readonly names: Names;
+  private readonly overview: Overview;
+  private readonly photos: Photos;
+  private readonly dpr = Math.min(window.devicePixelRatio || 1, 2);
+  private readonly reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  private readonly disposers: (() => void)[] = [];
   private theme: Theme = readTheme();
   private model: Model | null = null;
+  private state = EMPTY;
+  private axis: TimeAxis = { pos: new Float64Array(), length: 0, days: [] };
+  private lanes: Lanes = { people: false, rows: peopleRows(0), rowOf: () => -1, commits: [] };
+  /** Commits that are new since the last visit, per row. */
+  private news = new Map<number, number>();
   private W = 0;
   private H = 0;
-  private dpr = Math.min(window.devicePixelRatio || 1, 2);
-  private reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  private state: MapState = {
-    focus: -1,
-    selected: -1,
-    hidden: new Set(),
-    dimMerged: true,
-    uncommitted: 0,
-    compare: -1,
-    authorMask: null,
-    fresh: null,
-    chainMask: null,
-    pulls: new Map(),
-  };
-  private hoverChain = -1;
-  private hover = -1;
-  private hoverStub: Stub | null = null;
-  private hoverTag = -1;
-  private axisHover = false;
-  private hits: Omit<FrameResult, 'head'> = { labels: [], stubs: [], tags: [], work: null };
-  private readonly photos: Photos;
-  /** The zoom the rows were arranged for, as a power of two. */
-  private zoomStep = 0;
-  /** Branches on their way to another row. */
-  private move: { from: Float64Array; to: Float64Array; t0: number; anchor: number } | null = null;
-  private pointer: { x: number; y: number } | null = null;
+  /** Where the names start. */
+  private edge = 0;
+  /** Extra space above the rows, when they don't fill the map. */
+  private lift = 0;
+  /** The camera still has to go to where the map opens. */
+  private opening = true;
+  /** The branch it went to last, and when. */
+  private aim = { chain: -1, at: 0 };
+  private hover = NOTHING;
+  private hits: Hits = { unit: 'day', labels: [], tags: [], beads: [], work: null };
+  private background = '';
+  private hoverSent = false;
   private stale = true;
+  private namesStale = true;
+  private overviewStale = true;
   private paused = false;
   private raf = 0;
-  private drag: { x: number; y: number; moved: number; axis: boolean } | null = null;
-  private disposers: (() => void)[] = [];
-  private hoverSent = false;
-
-  private emitHover(h: Hover | null): void {
-    if (!h && !this.hoverSent) return;
-    this.hoverSent = !!h;
-    this.cb.onHover(h);
-  }
+  private drag: { x: number; y: number; moved: number } | null = null;
 
   constructor(
-    private stage: HTMLElement,
-    private canvas: HTMLCanvasElement,
-    mini: HTMLCanvasElement,
-    /** The glow behind HEAD. CSS makes it pulse. */
-    private glow: HTMLElement,
-    private cb: FlatMapCallbacks,
+    private readonly host: HTMLElement,
+    strip: HTMLElement,
+    private readonly cb: FlatMapCallbacks,
   ) {
+    this.canvas.className = 'map';
+    this.canvas.setAttribute('role', 'img');
+    this.canvas.setAttribute('aria-label', 'Map of the git history. The newest commits are on the right, next to the names of their branches. The list view has the same commits as text.');
+    host.append(this.canvas);
     this.photos = new Photos(
       () => (this.dirty = true),
       (people) => cb.onNeedPhotos(people),
     );
-    this.ctx = canvas.getContext('2d')!;
-    this.minimap = new Minimap(mini, this.dpr);
-    this.bindInput(mini);
+    this.names = new Names(host, {
+      onPick: (row) => {
+        this.pick(row);
+        if (this.state.focus !== row && !this.shows(row)) this.flyToChain(row);
+      },
+      onContext: (row, x, y) => !this.lanes.people && cb.onContext({ kind: 'chain', index: row }, x, y),
+      onHover: (row, y) => this.hoverName(row, y),
+      onScroll: (top) => {
+        if (this.cam.flying || Math.abs(top - this.cam.top) < 1) return;
+        this.cam.top = top;
+        this.dirty = true;
+      },
+      onWheel: (e) => {
+        e.preventDefault();
+        if (e.ctrlKey) this.wheel(e, this.edge);
+        else this.pan(0, -this.wheelBy(e, e.deltaY || e.deltaX));
+      },
+      onKind: cb.onKind,
+    });
+    this.overview = new Overview(
+      strip,
+      {
+        onRange: ({ from, to }) => this.showDays(from, to),
+        onJump: (day) => this.fly({ ...this.cam.view, tx: this.edge / 2 - posAt(this.axis, day) * this.cam.col }),
+        onHover: (h) => {
+          const r = host.getBoundingClientRect();
+          this.emitHover(h && { kind: 'note', title: h.title, meta: h.meta, x: h.x - r.left, y: h.y - r.top });
+        },
+      },
+      () => (this.dirty = true),
+    );
+    this.bindInput();
     const ro = new ResizeObserver(() => this.resize());
-    ro.observe(stage);
+    ro.observe(host);
     const mo = new MutationObserver(() => this.refreshTheme());
     mo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
     this.disposers.push(
@@ -141,44 +199,59 @@ export class MapController {
   }
 
   /** Setting it asks for a frame. Without one to draw, nothing runs at all. */
-  private get dirty(): boolean {
-    return this.stale;
-  }
   private set dirty(on: boolean) {
     this.stale = on;
-    if (on) this.wake();
-  }
-
-  private wake(): void {
-    if (this.raf || this.paused) return;
+    if (!on || this.raf || this.paused) return;
     this.raf = requestAnimationFrame((now) => {
       this.raf = 0;
       this.frame(now);
     });
   }
 
+  private emitHover(h: Hover | null): void {
+    if (!h && !this.hoverSent) return;
+    this.hoverSent = !!h;
+    this.cb.onHover(h);
+  }
+
   dispose(): void {
     cancelAnimationFrame(this.raf);
     this.disposers.forEach((d) => d());
+    this.names.dispose();
+    this.overview.dispose();
+    this.canvas.remove();
   }
 
   // --- Data and state ------------------------------------------------------------
 
   /** `state` belongs to the new graph: what is hidden decides where everything goes. */
-  setModel(m: Model, keepView: boolean, state: MapState): void {
-    const first = !this.model;
+  setModel(m: Model, keepView: boolean, state: FlatMapState): void {
+    const before = this.model;
     this.model = m;
     this.state = state;
     recolor(m, this.theme.dark);
-    this.move = null;
-    if (first || !keepView) this.cam.set(this.startView());
-    else this.settle(this.cam.kx, false);
+    if (!before || !keepView) this.opening = true;
+    if (!before) return this.arrange(() => -1);
+    const at = new Map(m.data.commits.map((c, i) => [c.hash, i]));
+    this.arrange((i) => at.get(before.data.commits[i].hash) ?? -1);
+  }
+
+  setState(s: Partial<FlatMapState>): void {
+    const before = this.state;
+    const next = (this.state = { ...before, ...s });
+    if (next.hidden !== before.hidden || next.byPeople !== before.byPeople || (next.byPeople && next.people !== before.people)) this.arrange((i) => i);
+    else if (next.uncommitted > 0 !== before.uncommitted > 0) this.settle();
+    if (next.fresh !== before.fresh) this.countNews();
+    if (next.authorMask !== before.authorMask || next.fresh !== before.fresh || next.focus !== before.focus) this.overviewStale = true;
+    if ((next.selected !== before.selected && next.selected >= 0) || next.focus !== before.focus) this.keepSelected();
+    this.namesStale = true;
     this.dirty = true;
   }
 
   /** Photo URL per person, or null for people without one. */
   setPhotos(urls: Map<string, string | null>): void {
     this.photos.urls = urls;
+    this.namesStale = true;
     this.dirty = true;
   }
 
@@ -188,506 +261,665 @@ export class MapController {
     this.dirty = true;
   }
 
-  setState(s: Partial<MapState>): void {
-    const before = this.state;
-    const hash = this.selectedHash;
-    this.state = { ...before, ...s };
-    if (this.state.hidden !== before.hidden || this.state.pulls !== before.pulls) this.settle(this.cam.kx, !this.paused);
-    else if (this.state.focus !== before.focus) this.rebuildMinimap();
-    if (this.selectedHash !== hash) this.keepSelected();
+  /** Stops drawing while another view covers the map. */
+  setPaused(paused: boolean): void {
+    this.paused = paused;
+    if (paused) this.hover = NOTHING;
     this.dirty = true;
-  }
-
-  private get selectedHash(): string | undefined {
-    return this.model?.data.commits[this.state.selected]?.hash;
-  }
-
-  /** The details that open take room from the map. Moves it when they would cover the selected commit. */
-  private keepSelected(): void {
-    const m = this.model;
-    const c = m?.data.commits[this.state.selected];
-    if (!m || !c || this.paused || this.cam.flying) return;
-    const x = m.X(c.gen) * this.cam.kx + this.cam.tx;
-    const y = this.yOf(c.chain) * this.cam.ky + this.cam.ty;
-    const dx = Math.min(0, this.W - 40 - x);
-    const dy = Math.min(0, this.H - 60 - y);
-    if (dx || dy) this.fly({ ...this.cam.snapshot(), tx: this.cam.tx + dx, ty: this.cam.ty + dy });
-  }
-
-  private rebuildMinimap(): void {
-    if (this.model) this.minimap.rebuild(this.model, this.move?.to ?? this.model.y, this.state.focus, this.state.hidden, this.theme);
-  }
-
-  // --- Rows ------------------------------------------------------------------------
-
-  /** World y a branch has, or will have once it stops moving. */
-  private yOf(chain: number): number {
-    return (this.move?.to ?? this.model!.y)[chain];
-  }
-
-  /** Arranges the rows for a zoom. Branches glide to their new row. */
-  private settle(kx: number, glide: boolean): void {
-    const m = this.model;
-    if (!m) return;
-    this.zoomStep = Math.round(Math.log2(kx) * 2) / 2;
-    const to = arrange(m, 2 ** this.zoomStep, this.state.hidden, this.state.pulls);
-    if (glide && !this.reducedMotion) this.move = { from: m.y.slice(), to, t0: performance.now(), anchor: this.anchor() };
-    else {
-      const a = this.anchor();
-      if (glide && a >= 0) this.cam.ty -= (to[a] - m.y[a]) * this.cam.ky;
-      m.y = to;
-      this.move = null;
-    }
-    this.rebuildMinimap();
-    this.dirty = true;
-  }
-
-  /** The branch that must stay where it is on screen while the others move: the one you are looking at. */
-  private anchor(): number {
-    const m = this.model!;
-    const { focus, selected, hidden } = this.state;
-    const on = (i: number) => {
-      const y = m.y[i] * this.cam.ky + this.cam.ty;
-      return !hidden.has(i) && y > TIMELINE_H && y < this.H;
-    };
-    const chosen = selected >= 0 ? m.data.commits[selected].chain : focus;
-    if (chosen >= 0 && on(chosen)) return chosen;
-    if (this.pointer) {
-      const near = pickBranch(m, this.cam, hidden, this.pointer.x, this.pointer.y);
-      if (near >= 0) return near;
-    }
-    const main = m.data.chains.findIndex((c) => c.isMain);
-    return main >= 0 && on(main) ? main : -1;
-  }
-
-  /** Moves branches a step further. Returns true while they are still on their way. */
-  private glide(now: number): boolean {
-    const g = this.move;
-    const m = this.model;
-    if (!g || !m) return false;
-    const p = Math.max(0, Math.min(1, (now - g.t0) / MOVE_MS));
-    const e = 1 - Math.pow(1 - p, 3);
-    const y = g.from.map((v, i) => v + (g.to[i] - v) * e);
-    if (g.anchor >= 0 && !this.cam.flying) this.cam.ty -= (y[g.anchor] - m.y[g.anchor]) * this.cam.ky;
-    m.y = y;
-    if (p < 1) return true;
-    m.y = g.to;
-    this.move = null;
-    return false;
   }
 
   private refreshTheme(): void {
     this.theme = readTheme();
     if (this.model) recolor(this.model, this.theme.dark);
-    this.rebuildMinimap();
+    this.namesStale = true;
     this.dirty = true;
+  }
+
+  // --- Where everything goes --------------------------------------------------------
+
+  /**
+   * Gives everything its place. What you were looking at stays where it is on screen:
+   * `follow` says which commit an old one is now, or -1.
+   */
+  private arrange(follow: (commit: number) => number): void {
+    const m = this.model;
+    if (!m) return;
+    const { state: s, cam, axis: old, lanes: before } = this;
+    const { commits, chains } = m.data;
+    const { col, tx, top } = cam.goal;
+    const shows = (i: number) => i >= 0 && !s.hidden.has(commits[i].chain);
+
+    let rowOf = (i: number) => commits[i].chain;
+    let list = m.commitsOf;
+    if (s.byPeople) {
+      const row = new Map(s.people.map((p, i) => [p.key, Math.min(i, MOST_PEOPLE)]));
+      rowOf = (i) => row.get(this.cb.personKey(commits[i].author, commits[i].email)) ?? MOST_PEOPLE;
+      list = Array.from({ length: Math.min(s.people.length, MOST_PEOPLE + 1) }, () => []);
+      commits.forEach((_, i) => shows(i) && list[rowOf(i)]?.push(i));
+    }
+    this.axis = timeAxis(m.data, { skip: s.hidden, rowOf: s.byPeople ? rowOf : undefined });
+    this.lanes = { people: s.byPeople, rowOf, commits: list, rows: before.rows };
+    this.painter.reset();
+    this.hover = NOTHING;
+    this.setRows();
+    this.countNews();
+    this.overviewStale = true;
+    if (this.opening) return this.open();
+
+    // Next to the names it stays there, also when there are newer commits now.
+    if (tx <= this.edge - NOW_W - old.length * col + 1) cam.set({ col, tx: -Infinity, top });
+    else {
+      const middle = (this.edge * 0.6 - tx) / col;
+      let was = -1;
+      let is = -1;
+      let best = Infinity;
+      old.pos.forEach((p, i) => {
+        const d = Math.abs(p - middle);
+        if (!(d < best)) return;
+        const now = follow(i);
+        if (!shows(now)) return;
+        best = d;
+        was = i;
+        is = now;
+      });
+      if (is >= 0) cam.set({ col, tx: (old.pos[was] - this.axis.pos[is]) * col + tx, top });
+    }
+    // Main stays at its height, whatever is above it now.
+    const main = chains.findIndex((c) => c.isMain);
+    if (before.people !== s.byPeople) cam.top = this.topFor(s.byPeople ? 0 : main);
+    else if (!s.byPeople && main >= 0) {
+      const y = before.rows.y[before.rows.named[0]] - top;
+      if (y > 0 && y < this.room) cam.top = this.lanes.rows.y[main] - y;
+    }
+    this.settle();
+  }
+
+  /** A few rows get more room than many. */
+  private setRows(): void {
+    const { model: m, state: s, axis, lanes } = this;
+    if (!m) return;
+    const make = (roomy: number) => (s.byPeople ? peopleRows(lanes.commits.length, roomy) : branchRows(m.data, m.states, axis, m.ends, s.hidden, roomy));
+    let rows = make(1);
+    if (this.H) {
+      const roomy = clamp(Math.floor(((this.room * 0.7) / rows.height) * 4) / 4, 1, 1.5);
+      if (roomy > 1) rows = make(roomy);
+    }
+    this.lanes = { ...lanes, rows };
+    this.namesStale = true;
+    this.dirty = true;
+  }
+
+  private countNews(): void {
+    this.news = new Map();
+    this.state.fresh?.forEach((on, i) => {
+      if (!on || Number.isNaN(this.axis.pos[i])) return;
+      const row = this.lanes.rowOf(i);
+      this.news.set(row, (this.news.get(row) ?? 0) + 1);
+    });
+    this.namesStale = true;
   }
 
   private resize(): void {
-    const { W, H } = this;
-    this.W = this.stage.clientWidth;
-    this.H = this.stage.clientHeight;
-    this.canvas.width = Math.round(this.W * this.dpr);
-    this.canvas.height = Math.round(this.H * this.dpr);
-    this.canvas.style.width = `${this.W}px`;
-    this.canvas.style.height = `${this.H}px`;
-    if (this.W < W || this.H < H) this.keepSelected();
+    const { clientWidth: W, clientHeight: H } = this.host;
+    // Without a size, another view covers the map.
+    if (!W || !H || (W === this.W && H === this.H)) return;
+    const smaller = W < this.W || H < this.H;
+    const edge = W - RIGHT - Math.round(clamp(W * 0.3, NAMES_MIN, NAMES_MAX));
+    const moved = edge - this.edge;
+    this.W = W;
+    this.H = H;
+    this.edge = edge;
+    this.canvas.width = Math.round(W * this.dpr);
+    this.canvas.height = Math.round(H * this.dpr);
+    this.canvas.style.width = `${W}px`;
+    this.canvas.style.height = `${H}px`;
+    this.names.place(edge, W - RIGHT - edge, STRIP_H, HEAD_H - STRIP_H);
+    this.setRows();
+    if (this.opening) return this.open();
+    // What was next to the names stays there.
+    const { flying, view, goal } = this.cam;
+    this.cam.set({ ...view, tx: view.tx + moved });
+    this.settle();
+    // The panel that opens with a branch takes some of the room it was going to have.
+    if (performance.now() - this.aim.at < 400) this.flyToChain(this.aim.chain);
+    else if (flying) this.fly({ ...goal, tx: goal.tx + moved });
+    if (smaller) this.keepSelected();
+  }
+
+  // --- Views ---------------------------------------------------------------------------
+
+  /** Height below the dates. */
+  private get room(): number {
+    return this.H - HEAD_H;
+  }
+
+  /** Right of the newest commit. */
+  private get nowW(): number {
+    const { model: m, state: s } = this;
+    return m && s.uncommitted > 0 && !s.byPeople && m.data.head >= 0 ? WORK_W : NOW_W;
+  }
+
+  /** So wide is a step when all of history shows. */
+  private get fitCol(): number {
+    return Math.min(MAX_FIT, (this.edge - this.nowW - LEFT) / Math.max(1, this.axis.length));
+  }
+
+  /** `tx` when the newest commit is next to the names. */
+  private endAt(col: number): number {
+    return this.edge - this.nowW - this.axis.length * col;
+  }
+
+  /** The closest view that doesn't leave the history, so you can't get lost. */
+  private hold(v: View): View {
+    const col = clamp(v.col, this.fitCol, Math.max(this.fitCol, MAX_COL));
+    return { col, tx: Math.max(this.endAt(col), Math.min(LEFT, v.tx)), top: clamp(v.top, 0, Math.max(0, this.lanes.rows.height - this.room)) };
+  }
+
+  private settle(): void {
+    // Rows that don't fill the map are a little above the middle.
+    this.lift = Math.round(Math.max(0, (this.room - this.lanes.rows.height) * 0.42));
+    if (this.cam.flying) this.fly(this.cam.goal);
+    else this.cam.set(this.hold(this.cam.view));
+    this.namesStale = true;
     this.dirty = true;
   }
 
-  /** Stops drawing while another view covers the map. */
-  setPaused(paused: boolean): void {
-    this.paused = paused;
-    this.dirty = true;
+  /** Opens at the newest commits, or a little further back when that's where you are. */
+  private open(): void {
+    const m = this.model;
+    if (!m || !this.W || !this.axis.days.length) return;
+    this.opening = false;
+    this.cam.stop();
+    this.settle();
+    let col = Math.max(this.fitCol, START_COL);
+    let tx = this.endAt(col);
+    const at = m.data.head >= 0 ? this.axis.pos[m.data.head] : NaN;
+    if (at * col + tx < 60) {
+      const wide = (this.edge - this.nowW - 60) / (this.axis.length - at);
+      if (wide >= START_COL / 3) {
+        col = Math.max(this.fitCol, wide);
+        tx = this.endAt(col);
+      } else tx = this.edge * 0.4 - at * col;
+    }
+    this.cam.set(this.hold({ col, tx, top: this.topFor(this.firstRow) }));
   }
 
-  // --- Views -----------------------------------------------------------------------
-
-  /** Screen y between the dates and the legend. */
-  private get middle(): number {
-    const top = this.model ? headerHeight(this.model) : TIMELINE_H;
-    return top + (this.H - top - FOOT_H) / 2;
+  /** Main, or whoever did most. */
+  private get firstRow(): number {
+    return this.lanes.people ? 0 : this.model!.data.chains.findIndex((c) => c.isMain);
   }
 
-  /** Room on the left for the names of the newest branches. */
-  private get lead(): number {
-    return Math.min(NAMES_W, this.W * 0.42);
-  }
-
-  /** Opens at the newest commits, with main as high as what is above it needs. */
-  private startView(): View {
-    const m = this.model!;
-    const d = m.data;
-    if (!d.commits.length) return this.cam.snapshot();
-    const kx = Math.max(1, Math.min(MAX_FIT, (this.W - this.lead - 60) / Math.max(COL_W, m.X(0))));
-    this.settle(kx, false);
-    const top = headerHeight(m) + 34;
-    const height = this.H - FOOT_H - top;
-    // Everything fits: put it in the middle. Otherwise the open work gets most of the room.
-    const ky = kx >= MESSAGES_AT ? Math.max(1, Math.min(1.6, height / (m.bottom - m.top + ROW_OPEN))) : 1;
-    const spare = height - (m.bottom - m.top) * ky - ROW_OPEN / 2;
-    const y = spare >= 0 ? top + spare / 2 - m.top * ky : top + Math.min(-m.top * ky, height * 0.36);
-    // Where you are must be in view, also when that isn't the newest commit.
-    const head = d.head >= 0 ? m.X(d.commits[d.head].gen) * kx : 0;
-    const x = head + this.lead > this.W - 120 ? this.W * 0.45 - head : this.lead;
-    return this.cam.viewAt(0, 0, kx, ky, x, y);
+  /** Scrolls a row to where you look first, with room for what is above it. */
+  private topFor(row: number): number {
+    const y = this.lanes.rows.y[row];
+    return y > this.room * 0.45 ? y - this.room * 0.45 : 0;
   }
 
   private fly(v: View): void {
-    this.cam.fly(v, performance.now(), this.reducedMotion);
+    this.cam.fly(this.hold(v), performance.now(), this.reducedMotion);
     this.dirty = true;
   }
 
   fitAll(): void {
-    const m = this.model;
-    if (!m) return;
-    const kx = Math.min(MAX_FIT, (this.W - this.lead - 60) / Math.max(COL_W, m.X(0)));
-    this.settle(kx, true);
-    const top = headerHeight(m) + 20;
-    const height = this.H - FOOT_H - top;
-    const ky = Math.min(kx >= MESSAGES_AT ? 1.6 : 1.1, height / (m.bottom - m.top + ROW_OPEN));
-    const v = this.cam.viewAt(0, m.top, kx, ky, this.lead, top + 14);
-    const spare = height - (m.bottom - m.top) * v.ky - 28;
-    this.fly({ ...v, ty: v.ty + Math.max(0, spare / 2) });
-  }
-
-  /** Fits time to the width, leaving the rows alone. */
-  fitTime(): void {
-    const m = this.model;
-    if (!m) return;
-    const kx = (this.W - this.lead - 60) / Math.max(COL_W, m.X(0));
-    this.fly({ ...this.cam.viewAt(0, 0, kx, this.cam.ky, this.lead, 0), ty: this.cam.ty });
+    if (this.model) this.fly({ col: this.fitCol, tx: -Infinity, top: this.topFor(this.firstRow) });
   }
 
   zoom(f: number): void {
-    this.fly(this.cam.zoomedAt(this.W / 2, this.middle, f));
-  }
-
-  stretchTime(f: number): void {
-    this.fly(this.cam.stretchedAt(this.W / 2, f));
+    const { cam, edge, state: s } = this;
+    // Pressing it twice goes twice as far, also while the first is on its way.
+    cam.set(cam.goal);
+    // Around what you are looking at.
+    const chosen = s.selected >= 0 ? this.axis.pos[s.selected] * cam.col + cam.tx : NaN;
+    const x = chosen > 0 && chosen < edge ? chosen : cam.tx <= this.endAt(cam.col) + 1 ? edge - this.nowW : edge / 2;
+    this.fly(cam.zoomedAt(x, f, this.fitCol));
   }
 
   pan(dx: number, dy: number): void {
-    this.cam.stop();
-    this.cam.tx += dx;
-    this.cam.ty += dy;
-    this.hold();
+    const v = this.cam.view;
+    this.cam.set(this.hold({ ...v, tx: v.tx + dx, top: v.top - dy }));
     this.dirty = true;
   }
 
-  /** Always keeps some history in view, so you can't get lost. */
-  private hold(): void {
-    const m = this.model;
-    if (!m) return;
-    const { cam } = this;
-    const right = m.X(0) * cam.kx;
-    cam.tx = Math.max(140 - right, Math.min(this.W - 140, cam.tx));
-    cam.ty = Math.max(TIMELINE_H + 90 - m.bottom * cam.ky, Math.min(this.H - 110 - m.top * cam.ky, cam.ty));
+  /** Shows a part of the history as wide as the map. */
+  private showSteps(x0: number, x1: number, most: number): void {
+    const room = this.edge - this.nowW - LEFT;
+    const col = clamp(room / Math.max(1, x1 - x0), this.fitCol, Math.max(most, this.fitCol));
+    this.fly({ ...this.cam.view, col, tx: LEFT + (room - (x1 - x0) * col) / 2 - x0 * col });
+  }
+
+  /** From the overview: another part, or more or less of it when only one edge is given. */
+  private showDays(from?: number, to?: number): void {
+    const v = this.cam.view;
+    if (from !== undefined && to !== undefined) this.cam.set(this.hold({ ...v, tx: -posAt(this.axis, from) * v.col }));
+    else {
+      const a = from !== undefined ? posAt(this.axis, from) : -v.tx / v.col;
+      const b = to !== undefined ? posAt(this.axis, to) : (this.edge - v.tx) / v.col;
+      const col = clamp(this.edge / Math.max(0.5, b - a), this.fitCol, Math.max(this.fitCol, MAX_COL));
+      this.cam.set(this.hold({ ...v, col, tx: from !== undefined ? this.edge - b * col : -a * col }));
+    }
+    this.dirty = true;
+  }
+
+  /** The step and the height of a commit, or null when it isn't on the map. */
+  private place(i: number): { pos: number; y: number } | null {
+    const pos = this.axis.pos[i] ?? NaN;
+    const y = Number.isNaN(pos) ? NaN : (this.lanes.rows.y[this.lanes.rowOf(i)] ?? NaN);
+    return Number.isNaN(y) ? null : { pos, y };
   }
 
   flyToCommit(i: number): void {
-    const m = this.model;
-    const c = m?.data.commits[i];
-    if (!m || !c) return;
-    const kx = Math.max(this.cam.kx, 1);
-    if (kx !== this.cam.kx) this.settle(kx, true);
-    this.fly(this.cam.viewAt(m.X(c.gen), this.yOf(c.chain), kx, Math.max(this.cam.ky, 1), Math.max(this.lead, this.W * 0.4), this.middle));
+    const p = this.place(i);
+    if (!p) return;
+    const col = Math.max(this.cam.goal.col, START_COL);
+    this.fly({ col, tx: this.edge * 0.5 - p.pos * col, top: p.y - this.room * 0.42 });
   }
 
-  /** Moves only as far as it takes to have a commit in view. */
-  reveal(i: number): void {
-    const m = this.model;
-    const c = m?.data.commits[i];
-    if (!m || !c) return;
-    const x = m.X(c.gen) * this.cam.kx + this.cam.tx;
-    const y = this.yOf(c.chain) * this.cam.ky + this.cam.ty;
-    const top = headerHeight(m) + 40;
-    const dx = x < 80 ? this.W * 0.35 - x : x > this.W - 90 ? this.W * 0.65 - x : 0;
-    const dy = y < top ? top - y : y > this.H - 90 ? this.H - 90 - y : 0;
-    if (dx || dy) this.fly({ ...this.cam.snapshot(), tx: this.cam.tx + dx, ty: this.cam.ty + dy });
+  /** Moves only as far as it takes to have a commit in view, or only its row. */
+  reveal(i: number, onlyRow = false): void {
+    const p = this.place(i);
+    if (!p) return;
+    const v = this.cam.goal;
+    const x = p.pos * v.col + v.tx;
+    const y = p.y + this.lift - v.top;
+    const dx = onlyRow ? 0 : x < 40 ? this.edge * 0.35 - x : x > this.edge - 12 ? this.edge * 0.65 - x : 0;
+    const dy = y < 30 ? y - 30 : y > this.room - 60 ? y - this.room + 60 : 0;
+    if (dx || dy) this.fly({ ...v, tx: v.tx + dx, top: v.top + dy });
   }
 
-  /** The commit an arrow key goes to: along the branch, or to the branch in the next row. */
-  neighbour(from: number, dir: 'newer' | 'older' | 'up' | 'down'): number {
-    const m = this.model;
-    const c = m?.data.commits[from];
-    if (!m || !c) return -1;
-    const { commits } = m.data;
-    if (dir === 'older') return c.parents[0] ?? -1;
-    if (dir === 'newer') {
-      const children = commits.map((_, i) => i).filter((i) => commits[i].parents[0] === from && !this.state.hidden.has(commits[i].chain));
-      return children.find((i) => commits[i].chain === c.chain) ?? children[0] ?? -1;
-    }
-    const sign = dir === 'up' ? -1 : 1;
-    let best = -1;
-    let bestD = Infinity;
-    commits.forEach((o, i) => {
-      if (this.state.hidden.has(o.chain)) return;
-      const rows = ((this.yOf(o.chain) - this.yOf(c.chain)) * sign) / ROW_OPEN;
-      if (rows <= 0.01) return;
-      const d = rows * 6 + Math.abs(o.gen - c.gen);
-      if (d < bestD) {
-        bestD = d;
-        best = i;
-      }
-    });
-    return best;
+  /** The panel that opens takes room from the map. Moves it when that would cover what you chose. */
+  private keepSelected(): void {
+    if (this.paused || this.opening) return;
+    const { selected, focus } = this.state;
+    if (selected >= 0) this.reveal(selected);
+    else if (focus >= 0 && !this.lanes.people) this.reveal(this.model!.data.chains[focus].tip, true);
+  }
+
+  /** The newest commit of a row is in view, and so is more than a speck of the rest. */
+  private shows(row: number): boolean {
+    const { cam, axis } = this;
+    const list = this.lanes.commits[row] ?? [];
+    const last = axis.pos[list[list.length - 1]];
+    const x = last * cam.col + cam.tx;
+    return x > 20 && x < this.edge && (cam.col >= 9 || (last - axis.pos[list[0]]) * cam.col > 40);
   }
 
   flyToChain(i: number): void {
     const m = this.model;
     if (!m || i < 0) return;
-    const ch = m.data.chains[i];
-    const x1 = m.X(m.data.commits[ch.tip].gen);
-    const x2 = m.X(ch.start);
-    const room = this.W - this.lead - 90;
-    const kx = Math.max(0.25, Math.min(1.6, room / Math.max(COL_W, x2 - x1)));
-    this.settle(kx, true);
-    // A branch too long for the screen shows its newest part.
-    const width = Math.min(room, (x2 - x1) * kx);
-    this.fly(this.cam.viewAt(x1, this.yOf(i), kx, Math.max(this.cam.ky, 0.9), this.lead + (room - width) / 2, this.middle));
+    this.aim = { chain: i, at: performance.now() };
+    // With people it has no row, but its commits are somewhere.
+    if (this.lanes.people) return this.flyToCommit(m.data.chains[i].tip);
+    const [x0, x1] = this.spanOf(i);
+    const y = this.lanes.rows.y[i];
+    if (Number.isNaN(x0 + x1 + y)) return;
+    const room = this.edge - 100;
+    const col = clamp(room / Math.max(1, x1 - x0), Math.max(9, this.fitCol), Math.max(56, this.fitCol));
+    // A branch too long for the map shows its newest part.
+    const width = Math.min(room, (x1 - x0) * col);
+    this.fly({ col, tx: 50 + (room + width) / 2 - x1 * col, top: y - this.room * 0.42 });
   }
 
-  // --- Input ------------------------------------------------------------------------
-
-  private local(e: MouseEvent) {
-    const r = this.canvas.getBoundingClientRect();
-    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  /** Where a branch starts and ends, in steps. */
+  private spanOf(i: number): [number, number] {
+    const { data, ends, states } = this.model!;
+    const { pos } = this.axis;
+    const or = (end: number, own: number) => (Number.isNaN(pos[end] ?? NaN) ? pos[own] : pos[end]);
+    return [or(ends.from[i], data.chains[i].first), or(isFinished(states[i]) ? ends.into[i] : -1, data.chains[i].tip)];
   }
 
-  private labelAt(x: number, y: number): number {
-    return this.hits.labels.find((l) => inside(l.box, x, y))?.chain ?? -1;
+  /** The commit an arrow key goes to: along the branch, or to the row above or below. */
+  neighbour(from: number, dir: 'newer' | 'older' | 'up' | 'down'): number {
+    const m = this.model;
+    const p = m && this.place(from);
+    if (!m || !p) return -1;
+    const { lanes, axis } = this;
+    const { commits } = m.data;
+    if (dir === 'older' || dir === 'newer') {
+      const row = lanes.commits[lanes.rowOf(from)];
+      const next = row[row.indexOf(from) + (dir === 'newer' ? 1 : -1)] ?? -1;
+      if (next >= 0 || lanes.people) return next;
+      // At the end of a branch, on to where it came from or went.
+      if (dir === 'older') return commits[from].parents.find((i) => this.place(i)) ?? -1;
+      return commits.findIndex((c, i) => c.parents.includes(from) && !!this.place(i));
+    }
+    const sign = dir === 'up' ? -1 : 1;
+    let best = -1;
+    let least = Infinity;
+    lanes.commits.forEach((list, row) => {
+      const rows = ((lanes.rows.y[row] - p.y) * sign) / lanes.rows.rowH;
+      const i = rows > 0.01 ? nearest(axis.pos, list, p.pos) : -1;
+      if (i < 0) return;
+      const cost = rows * 6 + Math.abs(axis.pos[i] - p.pos);
+      if (cost >= least) return;
+      least = cost;
+      best = i;
+    });
+    return best;
   }
 
-  private tagAt(x: number, y: number): number {
-    return this.hits.tags.find((t) => inside(t.box, x, y))?.commit ?? -1;
+  // --- What is where -------------------------------------------------------------------------
+
+  private rowY(row: number): number {
+    return HEAD_H + this.lift + this.lanes.rows.y[row] - this.cam.top;
+  }
+
+  private commitAt(x: number, y: number): number {
+    // From far away there are only beads.
+    if (this.hits.beads.length) return -1;
+    const { col, tx } = this.cam;
+    let best = -1;
+    let least = 13;
+    this.lanes.commits.forEach((list, row) => {
+      const dy = Math.abs(this.rowY(row) - y);
+      const i = dy < least ? nearest(this.axis.pos, list, (x - tx) / col) : -1;
+      if (i < 0) return;
+      const d = Math.hypot(this.axis.pos[i] * col + tx - x, dy);
+      if (d >= least) return;
+      least = d;
+      best = i;
+    });
+    return best;
+  }
+
+  private beadAt(x: number, y: number): Bead | undefined {
+    return this.hits.beads.find((b) => Math.hypot(b.x - x, b.y - y) < Math.max(9, b.r + 3));
+  }
+
+  private tagAt(x: number, y: number): Hits['tags'][number] | undefined {
+    return this.hits.tags.find((t) => inside(t.box, x, y));
   }
 
   /** A branch by its name or its line. */
   private branchAt(x: number, y: number): number {
-    const label = this.labelAt(x, y);
-    return label >= 0 || !this.model ? label : pickBranch(this.model, this.cam, this.state.hidden, x, y);
+    const label = this.hits.labels.find((l) => inside(l.box, x, y));
+    const m = this.model;
+    if (label || !m || this.lanes.people) return label?.chain ?? -1;
+    const at = (x - this.cam.tx) / this.cam.col;
+    let best = -1;
+    let least = 9;
+    m.states.forEach((state, i) => {
+      const d = Math.abs(this.rowY(i) - y);
+      if (!(d < least)) return;
+      const [from, to] = this.spanOf(i);
+      // Open branches go on to their name.
+      if (at < from || (at > to && isFinished(state))) return;
+      least = d;
+      best = i;
+    });
+    return best;
   }
 
-  private bindInput(mini: HTMLCanvasElement): void {
+  /** The card, or the month above it, whose heading is here. */
+  private cardAt(x: number, y: number): { card: Stretch; at: number } | null {
+    const { unit } = this.hits;
+    const over = y < STRIP_H ? OVER[unit] : unit;
+    if (y >= HEAD_H || x >= this.edge || !over) return null;
+    const list = stretches(this.axis, over);
+    const pos = (x - this.cam.tx) / this.cam.col;
+    const at = firstAfter(list, pos);
+    return list[at] && pos >= list[at].x0 ? { card: list[at], at: over === unit ? at : -1 } : null;
+  }
+
+  // --- Input ------------------------------------------------------------------------
+
+  private pick(row: number): void {
+    const { state: s, lanes } = this;
+    if (!lanes.people) return this.cb.onFocus(s.focus === row ? -1 : row);
+    const person = row < MOST_PEOPLE ? s.people[row] : undefined;
+    if (person) this.cb.onPerson(s.author === person.key ? null : person.key);
+  }
+
+  private wheelBy(e: WheelEvent, delta: number): number {
+    return delta * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? this.H : 1);
+  }
+
+  private wheel(e: WheelEvent, x: number): void {
+    // Pinching on a touchpad arrives as Ctrl + scroll, in small steps.
+    const f = Math.exp(-this.wheelBy(e, e.deltaY) * (e.ctrlKey ? 0.01 : 0.0016));
+    this.cam.set(this.hold(this.cam.zoomedAt(x, f, this.fitCol)));
+    this.dirty = true;
+  }
+
+  private bindInput(): void {
     const c = this.canvas;
-    const on = <K extends keyof HTMLElementEventMap>(el: HTMLElement, type: K, fn: (e: HTMLElementEventMap[K]) => void, opts?: AddEventListenerOptions) => {
-      el.addEventListener(type, fn as EventListener, opts);
-      this.disposers.push(() => el.removeEventListener(type, fn as EventListener, opts));
+    const on = <K extends keyof HTMLElementEventMap>(type: K, fn: (e: HTMLElementEventMap[K]) => void, opts?: AddEventListenerOptions) => {
+      c.addEventListener(type, fn as EventListener, opts);
+      this.disposers.push(() => c.removeEventListener(type, fn as EventListener, opts));
     };
 
-    on(c, 'pointerdown', (e) => {
+    on('pointerdown', (e) => {
       if (e.button !== 0) return;
-      const p = this.local(e);
-      this.drag = { x: e.clientX, y: e.clientY, moved: 0, axis: p.y < TIMELINE_H };
+      this.drag = { x: e.clientX, y: e.clientY, moved: 0 };
       this.cam.stop();
       c.setPointerCapture(e.pointerId);
-      if (!this.drag.axis) this.stage.classList.add('dragging');
     });
 
-    on(c, 'pointermove', (e) => {
-      const p = this.local(e);
+    on('pointermove', (e) => {
       const d = this.drag;
-      if (d) {
-        const dx = e.clientX - d.x;
-        const dy = e.clientY - d.y;
-        d.moved += Math.abs(dx) + Math.abs(dy);
-        d.x = e.clientX;
-        d.y = e.clientY;
-        if (d.axis) this.cam.set(this.cam.stretchedAt(p.x, Math.exp(dx * 0.006)));
-        else this.pan(dx, dy);
-        this.emitHover(null);
-        this.dirty = true;
-        return;
-      }
-      this.updateHover(p.x, p.y);
-    });
-
-    on(c, 'pointerleave', () => {
-      if (this.drag) return;
-      this.pointer = null;
-      this.hover = -1;
-      this.hoverChain = -1;
-      this.hoverTag = -1;
-      this.hoverStub = null;
-      this.axisHover = false;
+      if (!d) return this.updateHover(e.offsetX, e.offsetY);
+      const dx = e.clientX - d.x;
+      const dy = e.clientY - d.y;
+      d.moved += Math.abs(dx) + Math.abs(dy);
+      d.x = e.clientX;
+      d.y = e.clientY;
+      if (d.moved <= 4) return;
+      this.host.classList.add('dragging');
+      this.pan(dx, dy);
       this.emitHover(null);
-      this.dirty = true;
     });
 
-    on(c, 'pointerup', (e) => {
-      this.stage.classList.remove('dragging');
-      const d = this.drag;
+    on('pointerleave', () => {
+      if (!this.drag) this.setHover(NOTHING, null);
+    });
+
+    const stop = () => {
+      this.host.classList.remove('dragging');
       this.drag = null;
-      if (!d || d.moved > 4 || d.axis) return;
-      const p = this.local(e);
-      if (this.hits.work && inside(this.hits.work, p.x, p.y)) {
-        this.cb.onOpenChanges();
-        return;
-      }
-      const tag = this.tagAt(p.x, p.y);
-      if (tag >= 0) {
-        this.cb.onSelect(tag);
-        this.reveal(tag);
-        return;
-      }
-      if (this.hoverStub) {
-        const t = this.hoverStub.target;
-        this.hoverStub = null;
-        this.flyToCommit(t);
-        this.cb.onSelect(t);
-        return;
-      }
-      const lc = this.labelAt(p.x, p.y);
-      if (lc >= 0) {
-        this.cb.onFocus(this.state.focus === lc ? -1 : lc);
-        return;
-      }
-      const m = this.model;
-      const hit = m ? pickCommit(m, this.cam, this.state.hidden, p.x, p.y) : -1;
-      if (hit >= 0 && (e.ctrlKey || e.metaKey || e.shiftKey)) this.cb.onCompare(hit);
-      else if (hit >= 0) this.cb.onSelect(hit);
-      else {
-        // A click on the line of a branch is a click on the branch.
-        const line = this.branchAt(p.x, p.y);
-        if (line >= 0) this.cb.onFocus(this.state.focus === line ? -1 : line);
-        else this.cb.onSelect(-1);
-      }
+    };
+    on('pointercancel', stop);
+    on('pointerup', (e) => {
+      const d = this.drag;
+      stop();
+      if (d && d.moved <= 4) this.click(e);
     });
 
-    on(c, 'contextmenu', (e) => {
+    on('contextmenu', (e) => {
       e.preventDefault();
-      const p = this.local(e);
-      if (p.y < TIMELINE_H) return;
-      const label = this.labelAt(p.x, p.y);
-      const m = this.model;
-      const tag = this.tagAt(p.x, p.y);
-      const hit = tag >= 0 || label >= 0 || !m ? tag : pickCommit(m, this.cam, this.state.hidden, p.x, p.y);
-      const branch = hit < 0 ? this.branchAt(p.x, p.y) : -1;
-      const target: ContextTarget = hit >= 0 ? { kind: 'commit', index: hit } : branch >= 0 ? { kind: 'chain', index: branch } : { kind: 'map' };
+      const { offsetX: x, offsetY: y } = e;
+      if (y < HEAD_H) return;
+      const bead = this.beadAt(x, y);
+      const hit = this.tagAt(x, y)?.commit ?? (bead?.commits.length === 1 ? bead.commits[0] : this.commitAt(x, y));
+      const branch = hit >= 0 ? -1 : bead && !this.lanes.people ? bead.row : this.branchAt(x, y);
       this.emitHover(null);
-      this.cb.onContext(target, e.clientX, e.clientY);
+      this.cb.onContext(hit >= 0 ? { kind: 'commit', index: hit } : branch >= 0 ? { kind: 'chain', index: branch } : { kind: 'map' }, e.clientX, e.clientY);
     });
 
-    on(c, 'dblclick', (e) => {
-      const p = this.local(e);
-      if (p.y < TIMELINE_H) this.fitTime();
-      else if (this.tagAt(p.x, p.y) < 0 && this.branchAt(p.x, p.y) < 0) this.fly(this.cam.zoomedAt(p.x, p.y, 2));
+    on('dblclick', ({ offsetX: x, offsetY: y }) => {
+      if (y < HEAD_H || this.tagAt(x, y) || this.beadAt(x, y) || this.commitAt(x, y) >= 0 || this.branchAt(x, y) >= 0) return;
+      this.fly(this.cam.zoomedAt(x, 2, this.fitCol));
     });
 
     on(
-      c,
       'wheel',
       (e) => {
         e.preventDefault();
-        this.cam.stop();
-        const p = this.local(e);
-        const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? this.H : 1;
-        if (e.shiftKey) {
-          this.pan(-(e.deltaY + e.deltaX) * unit, 0);
-          return;
-        }
-        // Two fingers sideways on a touchpad.
-        if (!e.ctrlKey && Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
-          this.pan(-e.deltaX * unit, 0);
-          return;
-        }
-        // Pinching on a touchpad arrives as Ctrl + scroll, in small steps.
-        const f = Math.exp(-e.deltaY * unit * (e.ctrlKey ? 0.01 : 0.0015));
-        this.pointer = p;
-        // Over the timeline (or with Alt), zoom time only, like a chart axis.
-        this.cam.set(p.y < TIMELINE_H || e.altKey ? this.cam.stretchedAt(p.x, f) : this.cam.zoomedAt(p.x, p.y, f));
-        this.hold();
+        // Shift, or two fingers sideways on a touchpad.
+        if (e.shiftKey) this.pan(-this.wheelBy(e, e.deltaY + e.deltaX), 0);
+        else if (!e.ctrlKey && Math.abs(e.deltaX) > Math.abs(e.deltaY)) this.pan(-this.wheelBy(e, e.deltaX), 0);
+        else this.wheel(e, Math.min(e.offsetX, this.edge));
         this.emitHover(null);
-        this.dirty = true;
       },
       { passive: false },
     );
+  }
 
-    const lookAt = (e: PointerEvent, glide: boolean) => {
-      const r = mini.getBoundingClientRect();
-      const w = this.minimap.toWorld(e.clientX - r.left, e.clientY - r.top);
-      const v = this.cam.viewAt(w.x, w.y, this.cam.kx, this.cam.ky, this.W / 2, this.middle);
-      if (glide) this.fly(v);
-      else {
-        this.cam.set(v);
-        this.dirty = true;
-      }
-    };
-    on(mini, 'pointerdown', (e) => {
-      mini.setPointerCapture(e.pointerId);
-      lookAt(e, true);
-    });
-    on(mini, 'pointermove', (e) => {
-      if (e.buttons & 1 && mini.hasPointerCapture(e.pointerId)) lookAt(e, false);
-    });
+  private click(e: PointerEvent): void {
+    const { offsetX: x, offsetY: y } = e;
+    if (this.hits.work && inside(this.hits.work, x, y)) return this.cb.onOpenChanges();
+    const heading = this.cardAt(x, y);
+    if (heading) return this.showSteps(heading.card.x0, heading.card.x1, MAX_FIT);
+    const tag = this.tagAt(x, y);
+    const bead = tag ? undefined : this.beadAt(x, y);
+    if (bead && bead.commits.length > 1) {
+      this.setHover(NOTHING, null);
+      return this.showSteps(bead.card.x0, bead.card.x1, 60);
+    }
+    const hit = tag?.commit ?? bead?.commits[0] ?? this.commitAt(x, y);
+    if (hit >= 0) return e.ctrlKey || e.metaKey || e.shiftKey ? this.cb.onCompare(hit) : this.cb.onSelect(hit);
+    // A click on the line of a branch is a click on the branch.
+    const branch = this.branchAt(x, y);
+    if (branch >= 0) this.pick(branch);
+    else this.cb.onSelect(-1);
+  }
+
+  private setHover(next: typeof NOTHING, tip: Hover | null): void {
+    const h = this.hover;
+    if (h.row !== next.row || h.commit !== next.commit || h.card !== next.card) this.dirty = true;
+    this.hover = next;
+    this.names.highlight(next.row);
+    this.emitHover(tip);
+  }
+
+  private hoverName(row: number, clientY: number): void {
+    const branch = row >= 0 && !this.lanes.people;
+    this.setHover({ ...NOTHING, row }, branch ? { kind: 'branch', index: row, x: this.edge, y: clientY - this.host.getBoundingClientRect().top, left: true } : null);
   }
 
   private updateHover(x: number, y: number): void {
     const m = this.model;
-    if (!m) return;
-    this.pointer = { x, y };
-    const axis = y < TIMELINE_H;
-    const tag = axis ? -1 : this.tagAt(x, y);
-    const work = !axis && tag < 0 && !!this.hits.work && inside(this.hits.work, x, y);
-    const free = !axis && tag < 0 && !work;
-    const label = free ? this.labelAt(x, y) : -1;
-    const stub = free && label < 0 ? (this.hits.stubs.find((s) => (s.x - x) ** 2 + (s.y - y) ** 2 < 110) ?? null) : null;
-    const hover = free && label < 0 && !stub ? pickCommit(m, this.cam, this.state.hidden, x, y) : -1;
-    const chain = label >= 0 ? label : hover >= 0 ? m.data.commits[hover].chain : free && !stub ? pickBranch(m, this.cam, this.state.hidden, x, y) : -1;
-    if (axis !== this.axisHover || chain !== this.hoverChain || hover !== this.hover || tag !== this.hoverTag || stub?.target !== this.hoverStub?.target) this.dirty = true;
-    this.axisHover = axis;
-    this.hoverChain = chain;
-    this.hover = hover;
-    this.hoverTag = tag;
-    this.hoverStub = stub;
-    this.canvas.style.cursor = axis ? 'ew-resize' : chain >= 0 || hover >= 0 || tag >= 0 || stub || work ? 'pointer' : '';
-    if (hover >= 0 || tag >= 0) this.emitHover({ kind: 'commit', index: hover >= 0 ? hover : tag, x, y });
-    else if (stub) this.emitHover({ kind: 'stub', stub, x, y });
-    else if (work) this.emitHover({ kind: 'work', x, y });
-    else if (chain >= 0) this.emitHover({ kind: 'branch', index: chain, x, y });
-    else this.emitHover(null);
+    if (!m || this.cam.flying) return;
+    const { lanes, hits } = this;
+    const show = (cursor: string, over: Partial<typeof NOTHING>, tip: Hover | null) => {
+      this.canvas.style.cursor = cursor;
+      this.setHover({ ...NOTHING, ...over }, tip);
+    };
+    const heading = this.cardAt(x, y);
+    if (heading) return show('zoom-in', { card: heading.at }, { kind: 'note', ...this.whoIn(heading.card), x, y });
+    if (y < HEAD_H || x >= this.edge) return show('', {}, null);
+    if (hits.work && inside(hits.work, x, y)) return show('pointer', { row: m.data.commits[m.data.head].chain }, { kind: 'work', x, y });
+    const tag = this.tagAt(x, y);
+    if (tag) {
+      const { subject, time } = m.data.commits[tag.commit];
+      return show('pointer', { row: lanes.rowOf(tag.commit), commit: tag.commit }, { kind: 'note', title: tag.names.join(', '), meta: `On “${subject || '(no message)'}”, ${relTime(time)}`, x, y });
+    }
+    const bead = this.beadAt(x, y);
+    if (bead && bead.commits.length > 1) return show('zoom-in', { row: bead.row, commit: bead.commits[0] }, { kind: 'note', ...this.about(bead), x, y });
+    const hit = bead?.commits[0] ?? this.commitAt(x, y);
+    if (hit >= 0) return show('pointer', { row: lanes.rowOf(hit), commit: hit }, { kind: 'commit', index: hit, x, y });
+    const branch = this.branchAt(x, y);
+    if (branch >= 0) return show('pointer', { row: branch }, { kind: 'branch', index: branch, x, y });
+    show('', {}, null);
+  }
+
+  /** "7 commits by 3 people", and who. */
+  private whoIn(s: Stretch): { title: string; meta: string } {
+    const who: Who = new Map();
+    for (let i = s.first; i <= s.last; i++) if (!Number.isNaN(this.axis.pos[i])) this.countPerson(who, i);
+    const by = who.size === 1 ? [...who.values()][0].name : plural(who.size, 'person', 'people');
+    return { title: `${plural(s.count, 'commit')} by ${by}`, meta: who.size > 1 ? `${sayWho(who)}. Click to zoom in.` : 'Click to zoom in' };
+  }
+
+  private about({ row, commits: list }: Bead): { title: string; meta: string } {
+    const { commits, chains } = this.model!.data;
+    const who: Who = new Map();
+    for (const i of list) {
+      if (this.lanes.people) count(who, String(commits[i].chain), chains[commits[i].chain].name);
+      else this.countPerson(who, i);
+    }
+    const where = this.lanes.people ? `by ${this.state.people[row]?.name ?? 'others'}` : `on ${chains[row].name}`;
+    return { title: `${plural(list.length, 'commit')} ${where}`, meta: `${sayWho(who)}. Click to zoom in.` };
+  }
+
+  private countPerson(who: Who, commit: number): void {
+    const { author, email } = this.model!.data.commits[commit];
+    count(who, this.cb.personKey(author, email), author);
   }
 
   // --- Frame ------------------------------------------------------------------------------
 
-  private photo(i: number): HTMLImageElement | null {
-    const c = this.model!.data.commits[i];
-    return this.photos.of({ key: this.cb.personKey(c.author, c.email), email: c.email, hash: c.hash });
-  }
-
   private frame(now: number): void {
-    if (this.paused) return;
-    // Another zoom has room for other names. The step in between keeps rows from jumping back and forth.
-    if (this.model && !this.cam.flying && Math.abs(Math.log2(this.cam.kx) - this.zoomStep) > 0.4) this.settle(this.cam.kx, true);
-    const flying = this.cam.step(now);
-    const moving = this.glide(now) || flying;
-    const m = this.model;
-    if (!m || !(this.dirty || moving)) return;
+    const { model, cam, W, H, edge } = this;
+    if (this.paused || !model || !W) return;
+    const moving = cam.step(now);
+    if (!moving && !this.stale) return;
+    if (this.namesStale) this.showNames();
+    const top = this.names.scrollTo(cam.top);
+    // The names are where the browser puts them, which may be half a pixel off.
+    if (!moving) cam.top = top;
+    const { theme, state, axis, lanes, lift, hover } = this;
+    const { commits, chains } = model.data;
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    const { head, ...hits } = drawFrame(this.ctx, this.W, this.H, this.cam, this.theme, m, {
-      ...this.state,
-      hoverChain: this.hoverChain,
-      hover: this.hover,
-      hoverTag: this.hoverTag,
-      hoverStub: this.hoverStub,
-      axisActive: this.axisHover || !!this.drag?.axis,
-      photo: (i) => this.photo(i),
+    const { hits, background } = this.painter.draw({
+      W,
+      H,
+      edge,
+      cam,
+      lift,
+      theme,
+      model,
+      axis,
+      lanes,
+      state,
+      hover,
+      photo: (i) => {
+        const c = commits[i];
+        return this.photos.of({ key: this.cb.personKey(c.author, c.email), email: c.email, hash: c.hash });
+      },
+      personKey: this.cb.personKey,
     });
     this.hits = hits;
+    if (background !== this.background) this.host.style.background = this.background = background;
     this.photos.ask();
-    this.placeGlow(head);
-    this.minimap.draw(this.cam, this.W, this.H, this.theme);
-    this.dirty = false;
-    // The zoom may have ended a little past the step the rows are for.
-    if (moving || (!this.cam.flying && Math.abs(Math.log2(this.cam.kx) - this.zoomStep) > 0.4)) this.wake();
+    if (axis.days.length) {
+      // The same colour as the frame: the branch you look at, or else the one you are on.
+      const here = commits[model.data.head]?.chain ?? Math.max(0, chains.findIndex((c) => c.isMain));
+      const lead = state.focus >= 0 ? state.focus : here;
+      if (this.overviewStale) {
+        this.overview.set({
+          from: Math.floor(dayAt(axis, 0)),
+          to: Math.ceil(dayAt(axis, axis.length)),
+          days: axis.pos.map((p) => (Number.isNaN(p) ? NaN : dayAt(axis, p))),
+          match: state.focus >= 0 ? Uint8Array.from(commits, (c, i) => Number(c.chain === lead && (state.authorMask?.[i] ?? 1))) : state.authorMask,
+          fresh: state.fresh,
+        });
+        this.overviewStale = false;
+      }
+      this.overview.draw(theme, model.colors[lead], dayAt(axis, -cam.tx / cam.col), dayAt(axis, (edge - cam.tx) / cam.col));
+    }
+    this.dirty = moving;
   }
 
-  private placeGlow(head: FrameResult['head']): void {
-    const { style } = this.glow;
-    this.glow.hidden = !head;
-    if (!head) return;
-    style.transform = `translate(${head.x}px, ${head.y}px) scale(${head.r / GLOW_R})`;
-    style.color = head.color;
+  private showNames(): void {
+    this.namesStale = false;
+    const { model, state, lanes, theme, lift, news } = this;
+    const width = this.W - RIGHT - this.edge;
+    this.names.show(namesOf({ model: model!, state, lanes, theme, lift, news, width, photos: this.photos.urls, mostPeople: MOST_PEOPLE }));
   }
+}
+
+/** The commit of a row (oldest first) that is closest to a step, or -1. */
+function nearest(pos: Float64Array, row: number[], x: number): number {
+  let lo = 0;
+  let hi = row.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (pos[row[mid]] < x) lo = mid + 1;
+    else hi = mid;
+  }
+  if (!lo || lo === row.length) return row[Math.max(0, lo - 1)] ?? -1;
+  return x - pos[row[lo - 1]] < pos[row[lo]] - x ? row[lo - 1] : row[lo];
+}
+
+function count(who: Who, key: string, name: string): void {
+  const hit = who.get(key);
+  if (hit) hit.count++;
+  else who.set(key, { name, count: 1 });
+}
+
+/** "Ana 3, Rui 2 and 4 more". */
+function sayWho(who: Who): string {
+  const list = [...who.values()].sort((a, b) => b.count - a.count);
+  if (list.length === 1) return list[0].name;
+  const text = list.slice(0, 6).map((p) => `${p.name} ${p.count}`).join(', ');
+  return list.length > 6 ? `${text} and ${list.length - 6} more` : text;
 }

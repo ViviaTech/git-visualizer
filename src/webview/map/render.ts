@@ -1,22 +1,41 @@
 /**
  * Draws one frame of the map. Only what is on screen is drawn.
  *
- * Main runs through the middle. Finished branches are quiet arches above it,
- * open work hangs below in full colour. The newest commit is on the left and
- * time runs right into the past, so every open branch ends on the left, with its
- * name in front of it and the face of whoever made the last commit.
+ * Time runs from left to right in cards, one for each day (or week, month, year),
+ * with the same dates and faces as the cards in the list. Every branch runs through
+ * them in its own row and ends at its name, at the right edge. What shows of a commit
+ * depends on the room there is: from far away only how many there were, then a dot,
+ * then whoever made it, then the message.
  */
-import { initials, relTime, shortTime } from '../ui/format';
+import { Backdrop } from '../list/backdrop';
+import type { Unit } from '../list/groups';
+import { drawCard, drawCommit, drawPerson, drawRing, fit, groundOf, roundRect, withAlphaAny } from '../paint';
+import { plural } from '../ui/format';
 import type { Camera } from './camera';
-import { COL_W, ROW_DONE, ROW_OPEN, type Model } from './model';
-import { blend, inkOn, withAlpha, type Theme } from './theme';
-import { TIMELINE_H, drawBands, drawTimeline } from './timeline';
+import type { Model } from './model';
+import { isFinished, type MapRows } from './rows';
+import { blend, inkOn, quietInk, withAlpha, type Theme } from './theme';
+import { OVER, beadCards, cardNames, firstAfter, overName, pause, stretches, unitAt, type Stretch, type TimeAxis } from './time';
 
-/** Room under the dates for tags, when there are any. */
-const TAGS_H = 24;
-const FACE_R = 10;
-/** The little hook where a cut line would have joined another branch. */
-const CURL = 9;
+/** The month on top, and the heading of the cards below it. */
+export const STRIP_H = 26;
+export const HEAD_H = STRIP_H + 40;
+/** Between two cards. */
+const GAP = 4;
+/** Space after the newest commit, and more when there is work that isn't committed. */
+export const NOW_W = 18;
+export const WORK_W = 44;
+
+/** From how many pixels per step there is room for dots, for faces and for messages. */
+const DOTS_AT = 5;
+const FACES_AT = 21;
+const MESSAGES_AT = 84;
+/** Radius of a face, as in the list. */
+const R = 10;
+/** Between two lines of a message. */
+const LINE = 13;
+/** What belongs to a branch is mostly below its line: messages, tags, and how far it is from main. */
+export const BELOW = 7;
 
 export interface Rect {
   x: number;
@@ -30,79 +49,74 @@ export interface LabelHit {
   chain: number;
 }
 
-export interface TagHit {
-  box: Rect;
-  commit: number;
-}
-
-/** A clickable end of a cut line. `target` is the commit at the other end. */
-export interface Stub {
-  x: number;
-  y: number;
-  chain: number;
-  target: number;
-  kind: 'fork' | 'forkEnd' | 'merge' | 'mergeEnd';
-}
-
-export interface FrameState {
+export interface MapState {
   focus: number;
-  hoverChain: number;
   selected: number;
-  hover: number;
-  /** Commit whose tag is under the mouse, or -1. */
-  hoverTag: number;
-  hidden: Set<number>;
-  dimMerged: boolean;
   /** Second commit of a comparison, or -1. */
   compare: number;
-  /** When filtering by author: 1 for commits that match. */
+  /** Branches that aren't on the map. */
+  hidden: Set<number>;
+  dimMerged: boolean;
+  uncommitted: number;
+  /** When filtering: 1 for commits that match, and for branches with one of those. */
   authorMask: Uint8Array | null;
+  chainMask: Uint8Array | null;
   /** 1 for commits that are new since the last visit. */
   fresh: Uint8Array | null;
-  /** When filtering by author: 1 for chains with a matching commit. */
-  chainMask: Uint8Array | null;
-  /** Open pull request number for each chain that has one. */
+  /** Open pull request number for each branch that has one. */
   pulls: Map<number, number>;
-  uncommitted: number;
-  hoverStub: Stub | null;
-  axisActive: boolean;
-  /** The photo of whoever made a commit, or null for initials. */
-  photo(commit: number): HTMLImageElement | null;
 }
 
-export interface FrameResult {
+/** What gets a row: branches, or the people who committed. */
+export interface Lanes {
+  people: boolean;
+  rows: MapRows;
+  /** The row of a commit: its branch, or its author. */
+  rowOf(commit: number): number;
+  /** The commits in each row, oldest first. */
+  commits: number[][];
+}
+
+export interface Frame {
+  W: number;
+  H: number;
+  /** Where the names start. */
+  edge: number;
+  cam: Camera;
+  /** Extra space above the rows, when there are only a few. */
+  lift: number;
+  theme: Theme;
+  model: Model;
+  axis: TimeAxis;
+  lanes: Lanes;
+  state: MapState;
+  hover: { row: number; commit: number; card: number };
+  photo(commit: number): HTMLImageElement | null;
+  personKey(name: string, email: string): string;
+}
+
+/** Commits of one row and one card, so close together that they are one mark. */
+export interface Bead {
+  row: number;
+  card: Stretch;
+  commits: number[];
+  x: number;
+  y: number;
+  r: number;
+}
+
+export interface Hits {
+  unit: Unit;
+  /** Names of finished branches. The others have theirs at the edge. */
   labels: LabelHit[];
-  stubs: Stub[];
-  tags: TagHit[];
-  /** Where to put the glow around HEAD, when it is on screen. */
-  head: { x: number; y: number; r: number; color: string } | null;
-  /** Where the "uncommitted changes" marker was drawn, for clicks. */
+  /** Tags and other branches, below their commit. */
+  tags: { box: Rect; commit: number; names: string[] }[];
+  beads: Bead[];
+  /** The mark for changes that aren't committed. */
   work: Rect | null;
 }
 
-/** From this zoom on there is room for commits, and for their messages. */
-export const DOTS_AT = 6 / COL_W;
-export const MESSAGES_AT = 88 / COL_W;
-
-function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number | number[]): void {
-  ctx.beginPath();
-  if (ctx.roundRect) ctx.roundRect(x, y, w, h, r);
-  else ctx.rect(x, y, w, h);
-}
-
 type Measure = Pick<CanvasRenderingContext2D, 'measureText'>;
-
-export function truncate(ctx: Measure, text: string, max: number): string {
-  if (ctx.measureText(text).width <= max) return text;
-  let lo = 0;
-  let hi = text.length;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (ctx.measureText(text.slice(0, mid) + '…').width <= max) lo = mid;
-    else hi = mid - 1;
-  }
-  return text.slice(0, lo).trimEnd() + '…';
-}
 
 /** Breaks a commit message over a few short lines. The last one ends in "…" when there is more. */
 export function wrap(ctx: Measure, text: string, width: number, lines: number): string[] {
@@ -110,14 +124,14 @@ export function wrap(ctx: Measure, text: string, width: number, lines: number): 
   let rest = text.trim();
   while (rest && out.length < lines) {
     if (out.length === lines - 1 || ctx.measureText(rest).width <= width) {
-      out.push(truncate(ctx, rest, width));
+      out.push(fit(ctx, rest, width).replace(/ …$/, '…'));
       break;
     }
     const words = rest.split(' ');
     let line = words[0];
     let n = 1;
     while (n < words.length && ctx.measureText(`${line} ${words[n]}`).width <= width) line += ` ${words[n++]}`;
-    out.push(truncate(ctx, line, width));
+    out.push(fit(ctx, line, width));
     rest = words.slice(n).join(' ');
   }
   return out;
@@ -126,531 +140,803 @@ export function wrap(ctx: Measure, text: string, width: number, lines: number): 
 /** Full versions are landmarks: "v1.2.0". "v1.2.0-beta.3" matters less. */
 export const isRelease = (tag: string) => /^\D*\d+(\.\d+)*$/.test(tag);
 
-export function drawFrame(ctx: CanvasRenderingContext2D, W: number, H: number, cam: Camera, theme: Theme, model: Model, s: FrameState): FrameResult {
-  const { data, states } = model;
-  const { chains, commits } = data;
-  const col = COL_W * cam.kx;
-  const sx = (gen: number) => (data.maxGen - gen) * col + cam.tx;
-  const yOf = (chain: number) => model.y[chain] * cam.ky + cam.ty;
-  const result: FrameResult = { labels: [], stubs: [], tags: [], head: null, work: null };
-  const font = theme.font;
+/** The commits of one row, per card they are in. */
+export function perCard(list: number[], pos: Float64Array, cards: Stretch[]): { card: Stretch; commits: number[] }[] {
+  const out: { card: Stretch; commits: number[] }[] = [];
+  for (const i of list) {
+    let at = out[out.length - 1];
+    if (!at || pos[i] > at.card.x1) out.push((at = { card: cards[firstAfter(cards, pos[i])], commits: [] }));
+    at.commits.push(i);
+  }
+  return out;
+}
 
-  ctx.clearRect(0, 0, W, H);
-  if (!commits.length) return result;
-  const timeline = { W, H, cam, theme, model };
-  drawBands(ctx, timeline);
+interface Face {
+  name: string;
+  email: string;
+  /** One of their commits, to find their photo. */
+  commit: number;
+  count: number;
+}
 
-  // Generations on screen: x = (maxGen - gen) * col + tx.
-  const gHi = Math.min(data.maxGen, Math.ceil(data.maxGen - (-60 - cam.tx) / col));
-  const gLo = Math.max(0, Math.floor(data.maxGen - (W + 60 - cam.tx) / col));
-  const rowPx = ROW_OPEN * cam.ky;
-  const donePx = ROW_DONE * cam.ky;
-  const showDots = cam.kx >= DOTS_AT;
+export class Painter {
+  private readonly backdrop = new Backdrop();
+  private readonly faces = new WeakMap<Stretch, Face[]>();
+  /** For the cards in use now. */
+  private marks: { cards: Stretch[]; rows: Map<number[], ReturnType<typeof perCard>> } = { cards: [], rows: new Map() };
 
-  // --- What stands out, and what steps back ------------------------------------------
-  const isDone = (i: number) => states[i] === 'merged' || states[i] === 'loose';
-  const picked = s.selected >= 0 ? commits[s.selected].chain : -1;
-  const strong = (i: number) => i === s.hoverChain || i === s.focus || i === picked;
-  const inks = model.colors.map((c, i) => (s.dimMerged && isDone(i) && !strong(i) ? blend(blend(c, theme.muted, 0.45), theme.bg, 0.5) : c));
-  const color = (i: number) => inks[i];
-  const alpha = (i: number) => (s.focus >= 0 && i !== s.focus && i !== s.hoverChain ? (chains[i].isMain ? 0.4 : 0.13) : 1) * (s.chainMask && !s.chainMask[i] ? 0.25 : 1);
-  const commitAlpha = (i: number) => (s.authorMask && !s.authorMask[i] ? Math.min(0.16, alpha(commits[i].chain)) : alpha(commits[i].chain));
-  // Zoomed far out many lines share little room, so they get thinner.
-  const thin = Math.max(0.55, Math.min(1, 0.45 + cam.kx));
-  const width = (i: number) => (chains[i].isMain ? 2.5 + 2 * thin : (isDone(i) ? 1.5 : 2.5) * thin) + (strong(i) && !chains[i].isMain ? 1 : 0);
-  // Finished branches at the bottom, then open work, then what you point at, then main. Closer to main goes on top.
-  const depth = (i: number) => (chains[i].isMain ? 1e9 : strong(i) ? 5e8 : (isDone(i) ? -1e8 : 0) - Math.abs(model.y[i]));
-  const order = chains
-    .map((_, i) => i)
-    .filter((i) => !s.hidden.has(i))
-    .sort((a, b) => depth(a) - depth(b));
+  constructor(private readonly ctx: CanvasRenderingContext2D) {}
 
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.textBaseline = 'middle';
-  ctx.textAlign = 'left';
-  const dot = (x: number, y: number, radius: number) => {
+  /** Draws everything. `background` is the light behind it, for the stylesheet. */
+  draw(f: Frame): { hits: Hits; background: string } {
+    const { ctx } = this;
+    const { W, H, edge, axis, cam, theme: t } = f;
+    const ground = groundOf(t);
+    const hits: Hits = { unit: unitAt(axis, cam.col), labels: [], tags: [], beads: [], work: null };
+    ctx.clearRect(0, 0, W, H);
+    if (!axis.days.length) return { hits, background: ground };
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    const p = new Pass(ctx, f, ground, hits, this);
+
+    p.cards();
+    p.inside(W, () => {
+      p.bands();
+      p.lines();
+    });
+    p.inside(edge, () => {
+      p.work();
+      p.commits();
+      p.names();
+      p.messages(p.flags());
+    });
+    p.headings();
+
+    if (t.plain) return { hits, background: ground };
+    const { colors, data } = f.model;
+    const main = Math.max(0, data.chains.findIndex((c) => c.isMain));
+    const here = data.commits[data.head]?.chain ?? main;
+    const { focus } = f.state;
+    const lights = this.backdrop.paint(ctx, W, H, {
+      color: colors[focus >= 0 ? focus : here],
+      x: edge * 0.3,
+      dark: t.dark,
+      lines: (c, width) => p.glow(c, width),
+    });
+    return { hits, background: `${lights}, ${ground}` };
+  }
+
+  /** Who committed in a card, most first. */
+  facesOf(s: Stretch, f: Frame): Face[] {
+    const hit = this.faces.get(s);
+    if (hit) return hit;
+    const { commits } = f.model.data;
+    const found = new Map<string, Face>();
+    for (let i = s.first; i <= s.last; i++) {
+      if (Number.isNaN(f.axis.pos[i])) continue;
+      const { author: name, email } = commits[i];
+      const key = f.personKey(name, email);
+      const p = found.get(key);
+      if (p) p.count++;
+      else found.set(key, { name, email, commit: i, count: 1 });
+    }
+    const list = [...found.values()].sort((a, b) => b.count - a.count);
+    this.faces.set(s, list);
+    return list;
+  }
+
+  marksOf(list: number[], f: Frame, cards: Stretch[]): ReturnType<typeof perCard> {
+    if (this.marks.cards !== cards) this.marks = { cards, rows: new Map() };
+    let hit = this.marks.rows.get(list);
+    if (!hit) this.marks.rows.set(list, (hit = perCard(list, f.axis.pos, cards)));
+    return hit;
+  }
+
+  /** Forgets what it counted, when other commits show. */
+  reset(): void {
+    this.marks = { cards: [], rows: new Map() };
+  }
+}
+
+/** Draws the parts of one frame. */
+class Pass {
+  private readonly level: 'beads' | 'dots' | 'faces';
+  /** All cards, also those off screen. */
+  private readonly list: Stretch[];
+  private readonly main: number;
+
+  constructor(
+    private readonly ctx: CanvasRenderingContext2D,
+    private readonly f: Frame,
+    /** The solid colour closest to what is behind it all. */
+    private readonly ground: string,
+    private readonly hits: Hits,
+    private readonly painter: Painter,
+  ) {
+    const { col } = f.cam;
+    this.level = col < DOTS_AT ? 'beads' : col < FACES_AT ? 'dots' : 'faces';
+    this.list = stretches(f.axis, hits.unit);
+    this.main = f.model.data.chains.findIndex((c) => c.isMain);
+  }
+
+  private x(pos: number): number {
+    return pos * this.f.cam.col + this.f.cam.tx;
+  }
+
+  private xOf(commit: number): number {
+    return this.x(this.f.axis.pos[commit]);
+  }
+
+  private y(row: number): number {
+    return HEAD_H + this.f.lift + this.f.lanes.rows.y[row] - this.f.cam.top;
+  }
+
+  /** Draws below the dates, up to `right`. */
+  inside(right: number, draw: () => void): void {
+    this.ctx.save();
+    this.ctx.beginPath();
+    this.ctx.rect(0, HEAD_H, right, this.f.H - HEAD_H);
+    this.ctx.clip();
+    draw();
+    this.ctx.restore();
+  }
+
+  /** The cards on screen, with their edges and their place in the list. */
+  private *visible(list = this.list): Generator<[s: Stretch, x0: number, x1: number, at: number]> {
+    const { cam, edge } = this.f;
+    for (let k = firstAfter(list, -cam.tx / cam.col); k < list.length; k++) {
+      const x0 = this.x(list[k].x0);
+      if (x0 > edge) return;
+      yield [list[k], x0 + GAP / 2, this.x(list[k].x1) - GAP / 2, k];
+    }
+  }
+
+  // --- What stands out, and what steps back -------------------------------------------
+
+  private strong(row: number): boolean {
+    const { state: s, hover, lanes } = this.f;
+    return row === hover.row || (!lanes.people && row === s.focus) || (s.selected >= 0 && lanes.rowOf(s.selected) === row);
+  }
+
+  private finished(chain: number): boolean {
+    return isFinished(this.f.model.states[chain]);
+  }
+
+  /** A finished branch is halfway to grey, as in the list. */
+  private color(chain: number): string {
+    const { model, state, theme, lanes } = this.f;
+    const c = model.colors[chain];
+    return state.dimMerged && !lanes.people && this.finished(chain) && !this.strong(chain) ? blend(c, theme.muted, 0.5) : c;
+  }
+
+  private alpha(chain: number): number {
+    const { state: s, lanes, hover } = this.f;
+    let a = 1;
+    if (s.focus >= 0 && chain !== s.focus) a = chain === this.main ? 0.45 : !lanes.people && chain === hover.row ? 0.6 : 0.16;
+    else if (s.dimMerged && !lanes.people && this.finished(chain) && !this.strong(chain)) a = 0.75;
+    if (s.chainMask && !s.chainMask[chain]) a *= 0.35;
+    return a;
+  }
+
+  private commitAlpha(i: number): number {
+    const { model, state: s } = this.f;
+    const a = this.alpha(model.data.commits[i].chain);
+    return s.authorMask && !s.authorMask[i] ? Math.min(a, 0.22) : a;
+  }
+
+  // --- Behind the history ------------------------------------------------------------------
+
+  cards(): void {
+    const { ctx, f } = this;
+    const { theme: t, H, W, edge, hover } = f;
+    ctx.save();
     ctx.beginPath();
-    ctx.arc(x, y, radius, 0, Math.PI * 2);
-  };
+    ctx.rect(0, 0, edge - GAP, H);
+    ctx.clip();
+    for (const [, x0, x1, at] of this.visible()) drawCard(ctx, t, x0, STRIP_H, Math.max(2, x1 - x0), H - STRIP_H, at === hover.card ? 2 : 1);
+    ctx.restore();
+    // The names have a card too.
+    drawCard(ctx, t, edge, STRIP_H, W - edge - 8, H - STRIP_H);
+  }
 
-  // --- Lines ---------------------------------------------------------------------------
-  const bend = Math.max(3, Math.min(13, col / 2));
-  /** Long branches keep round corners, also from far away. */
-  const bendOf = (i: number) => Math.max(bend, Math.min(8, ((chains[i].end - chains[i].start) * col) / 4));
+  /** The row under the mouse, the one you chose, and the one you are on. */
+  bands(): void {
+    const { ctx, f } = this;
+    const { W, edge, theme: t, lanes, model, state: s, hover } = f;
+    const h = Math.min(44, lanes.rows.rowH - 4);
+    const head = model.data.commits[model.data.head]?.chain ?? -1;
+    ctx.globalAlpha = 1;
+    for (const row of lanes.rows.named) {
+      const y = this.y(row) + (lanes.people ? 0 : BELOW) - h / 2;
+      if (y > f.H || y + h < HEAD_H) continue;
+      const c = lanes.people ? t.fg : model.colors[row];
+      if (!lanes.people && row === head) {
+        // The same light as on the row of HEAD in the list.
+        const light = ctx.createLinearGradient(edge, 0, W - 12, 0);
+        light.addColorStop(0, withAlphaAny(c, t.dark ? 0.28 : 0.18));
+        light.addColorStop(1, withAlphaAny(c, 0));
+        ctx.fillStyle = light;
+        roundRect(ctx, edge + 4, y, W - edge - 16, h, 6);
+        ctx.fill();
+      }
+      const chosen = !lanes.people && row === s.focus;
+      const strength = chosen ? (t.dark ? 0.24 : 0.16) : row === hover.row ? (t.dark ? 0.12 : 0.08) : 0;
+      if (!strength) continue;
+      ctx.fillStyle = withAlphaAny(c, lanes.people ? strength / 2 : strength);
+      roundRect(ctx, 4, y, W - 16, h, 6);
+      ctx.fill();
+      if (!chosen && !t.plain) continue;
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = withAlphaAny(c, 0.7);
+      roundRect(ctx, 4.5, y + 0.5, W - 17, h - 1, 6);
+      ctx.stroke();
+    }
+  }
+
+  // --- Lines ------------------------------------------------------------------------------------
+
+  private get bend(): number {
+    return Math.max(1.5, Math.min(R, this.f.cam.col * 0.42));
+  }
+
+  /** From the commit at (x, y1) round two corners into the row of y2, right after it. */
+  private rise(ctx: CanvasRenderingContext2D, x: number, y1: number, y2: number): void {
+    const r = this.bend;
+    const ry = Math.min(R, Math.abs(y2 - y1) / 2) * Math.sign(y2 - y1);
+    ctx.moveTo(x, y1);
+    ctx.quadraticCurveTo(x + r, y1, x + r, y1 + ry);
+    ctx.lineTo(x + r, y2 - ry);
+    ctx.quadraticCurveTo(x + r, y2, x + 2 * r, y2);
+  }
+
+  /** The mirror image: along the row of y1, then into the commit at (x, y2). */
+  private land(ctx: CanvasRenderingContext2D, y1: number, x: number, y2: number): void {
+    const r = this.bend;
+    const ry = Math.min(R, Math.abs(y2 - y1) / 2) * Math.sign(y2 - y1);
+    ctx.lineTo(x - 2 * r, y1);
+    ctx.quadraticCurveTo(x - r, y1, x - r, y1 + ry);
+    ctx.lineTo(x - r, y2 - ry);
+    ctx.quadraticCurveTo(x - r, y2, x, y2);
+  }
+
+  private onMap(commit: number): boolean {
+    const { axis, lanes } = this.f;
+    return commit >= 0 && !Number.isNaN(axis.pos[commit]) && !Number.isNaN(lanes.rows.y[lanes.rowOf(commit)]);
+  }
+
+  /** The first and last x of a branch, without the line to its name. */
+  private span(chain: number): [number, number] {
+    const { ends, data } = this.f.model;
+    const ch = data.chains[chain];
+    const x0 = this.onMap(ends.from[chain]) ? this.xOf(ends.from[chain]) : this.xOf(ch.first);
+    const x1 = this.finished(chain) && this.onMap(ends.into[chain]) ? this.xOf(ends.into[chain]) : this.xOf(ch.tip);
+    return [x0, x1];
+  }
 
   /**
-   * From the commit at (x1, y1) round two corners to the commit at (x2, y2), on its left.
-   * The part between the rows runs next to the older commit, or to the newer one.
+   * One branch: out of the commit it started from, along its row, and into the merge that ended it.
+   * `leg` is how strong the way to its row is.
    */
-  const elbow = (x1: number, y1: number, x2: number, y2: number, nextToOlder: boolean, r = bend) => {
-    r = Math.min(r, Math.abs(y2 - y1) / 2);
-    const dir = Math.sign(y2 - y1);
-    const v = nextToOlder ? x1 - r : x2 + r;
+  private trace(ctx: CanvasRenderingContext2D, chain: number, leg: number): void {
+    const { ends, data } = this.f.model;
+    const from = ends.from[chain];
+    const into = this.finished(chain) ? ends.into[chain] : -1;
+    const y = this.y(chain);
     ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    if (!nextToOlder) ctx.lineTo(Math.min(x1, v + r), y1);
-    ctx.quadraticCurveTo(v, y1, v, y1 + r * dir);
-    ctx.lineTo(v, y2 - r * dir);
-    ctx.quadraticCurveTo(v, y2, v - r, y2);
-    ctx.lineTo(Math.min(x2, v - r), y2);
-    ctx.stroke();
-  };
-
-  const drawLink = (k: number, i: number) => {
-    const e = data.edges[k];
-    const other = e.merge ? commits[e.c].chain : commits[e.p].chain;
-    if (s.hidden.has(other)) return;
-    const xp = sx(commits[e.p].gen);
-    const xc = sx(commits[e.c].gen);
-    if (xp < -60 || xc > W + 60) return;
-    const yp = yOf(commits[e.p].chain);
-    const yc = yOf(commits[e.c].chain);
-    if ((yp < 0 && yc < 0) || (yp > H && yc > H)) return;
-    const c = color(i);
-
-    // A merge halfway a branch only shares what is there so far. Main going into a branch says least of all.
-    const { isMain } = chains[i];
-    if (e.merge && (isMain || chains[i].tip !== e.p)) {
-      const lit = strong(other) || (strong(i) && !isMain);
-      if ((isMain || !showDots) && !lit) return;
-      ctx.globalAlpha = Math.min(alpha(i), alpha(other)) * (lit ? 0.9 : 0.4);
-      ctx.strokeStyle = isMain ? theme.muted : c;
-      ctx.lineWidth = 1.2;
-      elbow(xp, yp, xc, yc, false);
-      return;
-    }
-
-    ctx.globalAlpha = alpha(i);
-    ctx.lineWidth = width(i);
-    if (!e.cut) {
-      // The way to main only connects. It passes other branches, so it is quieter than the branch itself.
-      if (!isDone(i) && !strong(i)) {
-        ctx.strokeStyle = blend(c, theme.bg, 0.5);
-        ctx.lineWidth = width(i) * 0.75;
-      } else ctx.strokeStyle = c;
-      elbow(xp, yp, xc, yc, !e.merge, bendOf(i));
-      return;
-    }
-
-    // Cut: the branch fades out in its own row, and a small hook marks the far end.
-    const tail = Math.max(18, 2 * col);
-    const [x1, x2, y] = e.merge ? [xp, xp - tail, yp] : [xc, xc + tail, yc];
-    const fade = ctx.createLinearGradient(x1, y, x2, y);
-    fade.addColorStop(0, c);
-    fade.addColorStop(1, withAlpha(c, 0));
-    ctx.strokeStyle = fade;
-    ctx.beginPath();
-    ctx.moveTo(x1, y);
-    ctx.lineTo(x2, y);
-    ctx.stroke();
-    if (!showDots) return;
-    const [hx, hy, dx] = e.merge ? [xc, yc, CURL] : [xp, yp, -CURL];
-    const dir = Math.sign(e.merge ? yp - yc : yc - yp) || 1;
-    ctx.strokeStyle = c;
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(hx, hy);
-    ctx.quadraticCurveTo(hx + dx, hy, hx + dx, hy + CURL * dir);
-    ctx.stroke();
-    ctx.fillStyle = c;
-    for (const [px, py] of [[x2, y], [hx + dx, hy + CURL * dir]]) {
-      dot(px, py, 2.2);
-      ctx.fill();
-    }
-    result.stubs.push({ x: x2, y, chain: i, target: e.merge ? e.c : e.p, kind: e.merge ? 'merge' : 'fork' });
-    result.stubs.push({ x: hx + dx, y: hy + CURL * dir, chain: i, target: e.merge ? e.p : e.c, kind: e.merge ? 'mergeEnd' : 'forkEnd' });
-  };
-
-  for (const i of order) {
-    for (const k of model.links[i]) drawLink(k, i);
-    const y = yOf(i);
-    // Up to the corners, which may be a little further in than the first and last commit.
-    const x1 = Math.max(sx(commits[chains[i].tip].gen), model.turnsOut[i] ? sx(chains[i].end) + 2 * bendOf(i) : -Infinity);
-    const x2 = Math.min(sx(commits[chains[i].first].gen), model.turnsIn[i] ? sx(chains[i].start) - 2 * bendOf(i) : Infinity);
-    if (y < TIMELINE_H - 20 || y > H + 20 || x2 < -20 || x1 > W + 20 || x2 <= x1) continue;
-    ctx.globalAlpha = alpha(i);
-    ctx.strokeStyle = color(i);
-    ctx.lineWidth = width(i);
-    ctx.beginPath();
-    ctx.moveTo(Math.max(-20, x1), y);
-    ctx.lineTo(Math.min(W + 20, x2), y);
+    if (this.onMap(from)) {
+      const x = this.xOf(from);
+      if (leg > 0) this.rise(ctx, x, this.y(data.commits[from].chain), y);
+      if (leg < 1) {
+        const { globalAlpha } = ctx;
+        ctx.globalAlpha = globalAlpha * leg;
+        if (leg > 0) ctx.stroke();
+        ctx.globalAlpha = globalAlpha;
+        ctx.beginPath();
+        ctx.moveTo(x + this.bend * 2, y);
+      }
+    } else ctx.moveTo(this.xOf(data.chains[chain].first), y);
+    if (this.onMap(into)) this.land(ctx, y, this.xOf(into), this.y(data.commits[into].chain));
+    else ctx.lineTo(this.xOf(data.chains[chain].tip), y);
     ctx.stroke();
   }
 
-  // The connection behind a hovered stub.
-  if (s.hoverStub) {
-    const t = commits[s.hoverStub.target];
+  /** A hundred quiet branches would draw a curtain over the map, so theirs are faint, or gone while their row is out of view. */
+  private leg(chain: number): number {
+    if (this.strong(chain) || this.finished(chain)) return 1;
+    if (this.y(chain) > this.f.H + 20) return 0;
+    return this.f.model.states[chain] === 'quiet' ? 0.22 : 1;
+  }
+
+  /** The branches on screen. The ones that matter most come last, so they lie on top. */
+  private order(): number[] {
+    const { model, lanes, edge, H } = this.f;
+    const base = this.main >= 0 && this.onMap(model.data.chains[this.main].tip) ? this.y(this.main) : HEAD_H;
+    const depth = (i: number) => (i === this.main ? 3e6 : this.strong(i) ? 2e6 : this.finished(i) ? 0 : 1e6) - Math.abs(this.y(i) - base);
+    return model.data.chains
+      .map((_, i) => i)
+      .filter((i) => {
+        if (Number.isNaN(lanes.rows.y[i])) return false;
+        const y = this.y(i);
+        const [x0, x1] = this.span(i);
+        // From far away, a branch of an hour is less than its own corners.
+        if (this.level === 'beads' && this.finished(i) && !this.strong(i) && x1 - x0 < this.bend * 4 + 2) return false;
+        if ((y < HEAD_H - 20 && base < HEAD_H - 20) || (y > H + 20 && base > H + 20)) return false;
+        // Open branches go on to their name.
+        return x0 < edge && (x1 > 0 || !this.finished(i));
+      })
+      .sort((a, b) => depth(a) - depth(b));
+  }
+
+  lines(): void {
+    if (this.f.lanes.people) return this.threads();
+    const { ctx, f } = this;
+    const { model, edge, state: s } = f;
+    const { chains, commits, head } = model.data;
+    const thin = this.level === 'beads' ? 0.8 : 1;
+    const working = s.uncommitted > 0 && head >= 0 ? commits[head].chain : -1;
+    const order = this.order();
+    for (const i of order) for (const k of model.extra[i]) this.link(k, i);
+    for (const i of order) {
+      const { isMain, isHead, tip } = chains[i];
+      const strong = this.strong(i);
+      const done = this.finished(i);
+      ctx.strokeStyle = this.color(i);
+      if (!done) {
+        // From the newest commit to the name.
+        ctx.globalAlpha = this.alpha(i) * (isHead || strong ? 0.8 : 0.32);
+        ctx.lineWidth = 1.5;
+        if (i === working) ctx.setLineDash([3, 4]);
+        ctx.beginPath();
+        ctx.moveTo(Math.max(0, Math.min(edge, this.xOf(tip))), this.y(i));
+        ctx.lineTo(edge + 9, this.y(i));
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      ctx.globalAlpha = this.alpha(i);
+      ctx.lineWidth = (isMain ? 4 : done ? 1.6 : 2.4) * thin + (strong && !isMain ? 0.8 : 0);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, edge, f.H);
+      ctx.clip();
+      this.trace(ctx, i, this.leg(i));
+      ctx.restore();
+    }
+  }
+
+  /** A merge on the way: the branch goes on after it. Main going into a branch says least of all. */
+  private link(k: number, i: number): void {
+    const { ctx, f } = this;
+    const { commits, chains, edges } = f.model.data;
+    const e = edges[k];
+    const other = commits[e.c].chain;
+    if (!this.onMap(e.p) || !this.onMap(e.c)) return;
+    const lit = this.strong(other) || (this.strong(i) && i !== this.main);
+    if ((i === this.main || this.level === 'beads') && !lit) return;
+    const x = this.xOf(e.c);
+    const y = this.y(commits[e.p].chain);
+    const start = Math.max(this.xOf(e.p), Math.min(x - 2 * this.bend, this.xOf(chains[i].tip)));
+    if (x < 0 || start > f.edge) return;
+    ctx.globalAlpha = Math.min(this.alpha(i), this.alpha(other)) * (lit ? 0.9 : 0.45);
+    ctx.strokeStyle = this.color(i);
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(start, y);
+    this.land(ctx, y, x, this.y(other));
+    ctx.stroke();
+  }
+
+  /** With people: a thread from someone's first commit to their name. */
+  private threads(): void {
+    const { ctx, f } = this;
     ctx.globalAlpha = 1;
-    ctx.setLineDash([4, 5]);
-    ctx.lineWidth = 1.5;
-    ctx.strokeStyle = model.colors[s.hoverStub.chain];
-    ctx.beginPath();
-    ctx.moveTo(s.hoverStub.x, s.hoverStub.y);
-    ctx.lineTo(sx(t.gen), yOf(t.chain));
-    ctx.stroke();
-    ctx.setLineDash([]);
+    ctx.lineWidth = 2;
+    f.lanes.commits.forEach((list, row) => {
+      const y = this.y(row);
+      if (!list.length || y < HEAD_H - 20 || y > f.H + 20) return;
+      ctx.strokeStyle = withAlphaAny(f.theme.fg, this.strong(row) ? 0.36 : 0.16);
+      ctx.beginPath();
+      ctx.moveTo(Math.max(0, Math.min(f.edge, this.xOf(list[0]))), y);
+      ctx.lineTo(f.edge + 9, y);
+      ctx.stroke();
+    });
   }
 
-  // --- Commits -----------------------------------------------------------------------------
-  const r = Math.max(2, Math.min(4.6, 3.6 * Math.sqrt(cam.kx)));
-  const sizeOf = (i: number) => {
-    const { chain, parents } = commits[i];
+  /** The light of the open branches, on the tiny canvas that blurs it. */
+  glow(c: CanvasRenderingContext2D, width: number): void {
+    if (this.f.lanes.people) return;
+    const { model, state: s } = this.f;
+    const { chains } = model.data;
+    c.lineCap = 'round';
+    for (const i of this.order()) {
+      if (this.finished(i) && s.focus !== i) continue;
+      const near = i === this.main || chains[i].isHead || i === s.focus;
+      c.globalAlpha = this.alpha(i) * (near ? 1 : 0.6);
+      c.strokeStyle = model.colors[i];
+      c.lineWidth = near ? width * 1.2 : width;
+      this.trace(c, i, this.leg(i));
+    }
+  }
+
+  // --- Commits -----------------------------------------------------------------------------------
+
+  /** The part of a row's commits that is on screen. */
+  private range(list: number[]): [number, number] {
+    const { axis, cam, edge } = this.f;
+    const find = (x: number) => {
+      let lo = 0;
+      let hi = list.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (axis.pos[list[mid]] < x) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    };
+    return [find((-R - 4 - cam.tx) / cam.col), find((edge + R + 4 - cam.tx) / cam.col)];
+  }
+
+  /** Rows with commits. The ones you point at come last, on top. */
+  private rowsOnScreen(): number[] {
+    const { lanes, H } = this.f;
+    const out: number[] = [];
+    lanes.commits.forEach((list, row) => {
+      const y = this.y(row);
+      if (list.length && y > HEAD_H - 16 && y < H + 16) out.push(row);
+    });
+    return out.sort((a, b) => Number(this.strong(a)) - Number(this.strong(b)));
+  }
+
+  private radius(i: number): number {
+    const { cam, model, lanes } = this.f;
+    const { chain, parents } = model.data.commits[i];
     const merge = parents.length > 1;
-    const big = i === s.hover || i === s.selected || i === s.compare;
-    return (chains[chain].isMain ? (merge ? 4.6 : big ? 3 : 1.6) : isDone(chain) ? 0.75 * r : r) * (big ? 1.35 : 1);
-  };
-  if (showDots) {
-    for (let g = gLo; g <= gHi; g++) {
-      for (const i of model.byGen[g]) {
+    const upTo = (most: number, part: number) => Math.max(1.8, Math.min(most, cam.col * part));
+    if (lanes.people) return upTo(merge ? 4 : 7, 0.3);
+    if (this.finished(chain)) return upTo(3.4, 0.24);
+    if (this.level === 'faces') return upTo(R, 0.36) / (merge ? 2 : 1);
+    return merge ? upTo(3.6, 0.26) : upTo(6, 0.3);
+  }
+
+  private disc(x: number, y: number, r: number, color: string): void {
+    this.ctx.beginPath();
+    this.ctx.arc(x, y, r, 0, Math.PI * 2);
+    this.ctx.fillStyle = color;
+    this.ctx.fill();
+  }
+
+  /** New since your last visit. */
+  private spark(x: number, y: number, r: number): void {
+    if (r < 6) {
+      // Around a small one, or nothing would be left of it.
+      this.ctx.beginPath();
+      this.ctx.arc(x, y, r + 2, 0, Math.PI * 2);
+      this.ctx.lineWidth = 1.6;
+      this.ctx.strokeStyle = this.f.theme.accent;
+      this.ctx.stroke();
+      return;
+    }
+    this.disc(x + r * 0.75, y - r * 0.75, 5, this.ground);
+    this.disc(x + r * 0.75, y - r * 0.75, 3.5, this.f.theme.accent);
+  }
+
+  commits(): void {
+    if (this.level === 'beads') return this.beads();
+    const { ctx, f } = this;
+    const { model, lanes, state: s, theme: t } = f;
+    const { commits, head } = model.data;
+    for (const row of this.rowsOnScreen()) {
+      const list = lanes.commits[row];
+      const [a, b] = this.range(list);
+      const y = this.y(row);
+      for (let k = a; k < b; k++) {
+        const i = list[k];
         const c = commits[i];
-        if (s.hidden.has(c.chain)) continue;
-        const y = yOf(c.chain);
-        if (y < TIMELINE_H - 10 || y > H + 10) continue;
-        const x = sx(g);
-        const { isMain } = chains[c.chain];
+        const x = this.xOf(i);
+        const alpha = this.commitAlpha(i);
+        const color = blend(this.color(c.chain), this.ground, alpha);
         const merge = c.parents.length > 1;
-        const size = sizeOf(i);
-        // On main a commit is a notch in the line, and a merge an open station.
-        if (merge || (!isMain && col >= 11)) {
-          ctx.globalAlpha = 1;
-          dot(x, y, size + (isMain ? 0 : 1.5));
-          ctx.fillStyle = theme.bg;
-          ctx.fill();
+        const r = this.radius(i);
+        ctx.globalAlpha = 1;
+        if (this.level === 'faces' && !merge && !lanes.people && !this.finished(c.chain)) {
+          drawCommit(ctx, t.font, { x, y, r, color, ground: this.ground, alpha, author: c.author, photo: f.photo(i), merge, head: i === head });
+        } else {
+          if (i === head) this.disc(x, y, r + 4, withAlpha(color, 0.4));
+          else if (r > 2.4) this.disc(x, y, r + 1.5, this.ground);
+          this.disc(x, y, r, color);
         }
-        ctx.globalAlpha = commitAlpha(i);
-        dot(x, y, size);
-        if (merge) {
-          ctx.lineWidth = isMain ? 2.2 : 1.7;
-          ctx.strokeStyle = color(c.chain);
+        ctx.globalAlpha = 1;
+        if (s.fresh?.[i]) this.spark(x, y, r);
+        if (i === s.selected || i === s.compare) drawRing(ctx, t, x, y, r, i === s.compare);
+        else if (i === f.hover.commit) {
+          ctx.beginPath();
+          ctx.arc(x, y, r + 2.5, 0, Math.PI * 2);
+          ctx.lineWidth = 1.4;
+          ctx.strokeStyle = withAlphaAny(t.fg, 0.6);
           ctx.stroke();
-        } else if (!isMain || col > 9) {
-          ctx.fillStyle = isMain ? 'rgba(255,255,255,0.85)' : color(c.chain);
-          ctx.fill();
         }
       }
     }
   }
 
-  // --- Names, and who made the last commit ---------------------------------------------------
-  const halo = (text: string, x: number, y: number, ink: string) => {
+  /** From far away: a mark per card, bigger the more commits there are. */
+  private beads(): void {
+    const { ctx, f, hits } = this;
+    const { model, lanes, state: s, theme: t, axis, edge } = f;
+    const { head } = model.data;
+    ctx.globalAlpha = 1;
+    const cards = beadCards(axis, hits.unit, f.cam.col);
+    const gap = cards === this.list ? GAP : 0.5;
+    for (const row of this.rowsOnScreen()) {
+      // The arches are close together, so theirs stay out of the way.
+      if (!lanes.people && this.finished(row)) continue;
+      const y = this.y(row);
+      const ink = lanes.people ? blend(t.fg, this.ground, 0.62) : this.color(row);
+      const alpha = lanes.people ? 1 : this.alpha(row);
+      for (const { card, commits } of this.painter.marksOf(lanes.commits[row], f, cards)) {
+        const x0 = this.x(card.x0) + gap;
+        const x1 = this.x(card.x1) - gap;
+        if (x1 < 0) continue;
+        if (x0 > edge) break;
+        const n = s.authorMask ? commits.reduce((sum, i) => sum + s.authorMask![i], 0) : commits.length;
+        const r = Math.max(2.5, Math.min(14, (x1 - x0) / 2, 2.6 + 1.8 * Math.sqrt(n)));
+        const middle = commits.reduce((sum, i) => sum + axis.pos[i], 0) / commits.length;
+        // Always inside its own card, so two never touch.
+        const x = Math.max(x0 + r, Math.min(x1 - r, this.x(middle)));
+        const color = blend(ink, this.ground, n ? alpha : Math.min(alpha, 0.25));
+        const hovered = f.hover.commit >= 0 && commits.includes(f.hover.commit);
+        if (!lanes.people && commits.includes(head)) this.disc(x, y, r + 4, withAlpha(color, 0.35));
+        else this.disc(x, y, r + 1.5, this.ground);
+        this.disc(x, y, r, color);
+        if (r >= 8 && n > 1) {
+          ctx.font = `700 ${n > 99 ? 9 : 10}px ${t.font}`;
+          ctx.fillStyle = inkOn(color);
+          ctx.textAlign = 'center';
+          ctx.fillText(String(n), x, y + 0.5);
+          ctx.textAlign = 'left';
+        }
+        if (s.fresh && commits.some((i) => s.fresh![i])) this.spark(x, y, r);
+        const chosen = commits.includes(s.selected);
+        if (chosen || commits.includes(s.compare)) drawRing(ctx, t, x, y, r, !chosen);
+        else if (hovered) drawRing(ctx, t, x, y, r, false);
+        hits.beads.push({ row, card, commits, x, y, r });
+      }
+    }
+  }
+
+  /** Work that isn't committed: a dashed ring at the end, like the one on top of the list. */
+  work(): void {
+    const { ctx, f, hits } = this;
+    const { model, state: s, lanes, theme: t, axis } = f;
+    const { head, commits } = model.data;
+    if (s.uncommitted <= 0 || lanes.people || !this.onMap(head)) return;
+    const x = this.x(axis.length) + WORK_W / 2;
+    const y = this.y(commits[head].chain);
+    if (x > f.edge || x < 0) return;
+    ctx.globalAlpha = 1;
+    this.disc(x, y, R + 1, this.ground);
+    ctx.setLineDash([3, 3]);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = model.colors[commits[head].chain];
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.font = `700 ${s.uncommitted > 99 ? 8 : 10}px ${t.font}`;
+    ctx.fillStyle = t.fg;
+    ctx.textAlign = 'center';
+    ctx.fillText(s.uncommitted > 99 ? '99+' : String(s.uncommitted), x, y + 0.5);
+    ctx.textAlign = 'left';
+    hits.work = { x: x - 14, y: y - 14, w: 28, h: 28 };
+  }
+
+  // --- Words -------------------------------------------------------------------------------------
+
+  private halo(text: string, x: number, y: number, ink: string): void {
+    const { ctx } = this;
     ctx.lineWidth = 4;
-    ctx.strokeStyle = theme.bg;
+    ctx.strokeStyle = this.ground;
     ctx.strokeText(text, x, y);
     ctx.fillStyle = ink;
     ctx.fillText(text, x, y);
-  };
-  const face = (i: number, x: number, y: number, c: string) => {
-    ctx.globalAlpha = 1;
-    dot(x, y, FACE_R + 2);
-    ctx.fillStyle = theme.bg;
-    ctx.fill();
-    ctx.globalAlpha = commitAlpha(i);
-    const img = s.photo(i);
-    dot(x, y, FACE_R);
-    if (img) {
-      ctx.save();
-      ctx.clip();
-      ctx.drawImage(img, x - FACE_R, y - FACE_R, FACE_R * 2, FACE_R * 2);
-      ctx.restore();
-      dot(x, y, FACE_R);
-      ctx.lineWidth = 2;
-      ctx.strokeStyle = c;
-      ctx.stroke();
-    } else {
-      ctx.fillStyle = c;
+  }
+
+  /** The names of finished branches, on their arch. */
+  names(): void {
+    const { ctx, f, hits } = this;
+    const { model, lanes, theme: t } = f;
+    if (lanes.people) return;
+    model.data.chains.forEach((ch, i) => {
+      if (!this.finished(i) || Number.isNaN(lanes.rows.y[i])) return;
+      const y = this.y(i) - 9;
+      if (y < HEAD_H - 10 || y > f.H) return;
+      const [a, b] = this.span(i);
+      const bend = this.bend * 2;
+      // It stays in view for as long as its arch does.
+      const x = Math.max(8, a + bend);
+      const room = Math.min(b - bend, f.edge - 8) - x;
+      if (room < 34) return;
+      const strong = this.strong(i);
+      ctx.font = `${strong ? 600 : 400} 11px ${t.font}`;
+      const text = fit(ctx, ch.name, room);
+      if (text !== ch.name && text.length < 6) return;
+      ctx.globalAlpha = this.alpha(i) < 0.5 ? 0.35 : 1;
+      this.halo(text, x, y, strong ? t.fg : quietInk(t));
+      hits.labels.push({ box: { x: x - 3, y: y - 8, w: ctx.measureText(text).width + 6, h: 16 }, chain: i });
+    });
+  }
+
+  /** Tags, and branches that point to a commit of another one. Gives where each ends, so the message goes below it. */
+  flags(): Map<number, number> {
+    const { ctx, f, hits } = this;
+    const { model, lanes, state: s, theme: t } = f;
+    const { chains, commits } = model.data;
+    const below = new Map<number, number>();
+    if (lanes.people) return below;
+    const all: { commit: number; names: string[]; tag: boolean; release: boolean }[] = [];
+    for (const [commit, refs] of model.refsAt) {
+      const { chain } = commits[commit];
+      if (!this.onMap(commit) || this.finished(chain)) continue;
+      const x = this.xOf(commit);
+      const y = this.y(chain);
+      if (x < -10 || x > f.edge || y < HEAD_H - 30 || y > f.H) continue;
+      const own = chains[chain].name;
+      const tags = refs.filter((r) => r.kind === 'tag').map((r) => r.name);
+      const release = tags.some(isRelease);
+      if (this.level === 'beads' && !release) continue;
+      const others = refs.filter((r) => r.kind !== 'tag' && r.name !== own && !(commit === chains[chain].tip && r.name.replace(/^[^/]+\//, '') === own)).map((r) => r.name);
+      const names = [...tags.sort((a, b) => Number(isRelease(b)) - Number(isRelease(a))), ...others];
+      if (names.length) all.push({ commit, names, tag: tags.length > 0, release });
+    }
+    // When there isn't room for all of them: full versions first, then the newest.
+    all.sort((a, b) => Number(b.release) - Number(a.release) || b.commit - a.commit);
+    const work = hits.work;
+    for (const { commit, names, tag } of all) {
+      const { chain } = commits[commit];
+      ctx.font = `600 10.5px ${t.font}`;
+      const mark = tag ? 12 : 0;
+      const text = fit(ctx, names[0], 150) + (names.length > 1 ? ` +${names.length - 1}` : '');
+      const w = ctx.measureText(text).width + 14 + mark;
+      // One at the right edge moves over, so you can read all of it.
+      const box = { x: Math.round(Math.min(this.xOf(commit) - 7, f.edge - w - 6)), y: Math.round(this.y(chain) + (this.level === 'faces' ? R : 7) + 5), w, h: 17 };
+      const covers = (o: Rect) => box.x - 4 < o.x + o.w && box.x + box.w + 4 > o.x && box.y < o.y + o.h && box.y + box.h > o.y;
+      if (hits.tags.some((o) => covers(o.box)) || (work && covers(work))) continue;
+      hits.tags.push({ box, commit, names });
+      below.set(commit, box.y + box.h);
+      const c = this.color(chain);
+      ctx.globalAlpha = this.commitAlpha(commit) < 0.5 ? 0.35 : 1;
+      roundRect(ctx, box.x + 0.5, box.y + 0.5, box.w - 1, box.h - 1, 5);
+      ctx.fillStyle = this.ground;
       ctx.fill();
-      ctx.font = `700 8.5px ${font}`;
-      ctx.fillStyle = inkOn(c);
-      ctx.textAlign = 'center';
-      ctx.fillText(initials(commits[i].author), x, y + 0.5);
-      ctx.textAlign = 'left';
-    }
-  };
-  const pill = (text: string, x: number, y: number, w: number, fill: string, ink: string) => {
-    roundRect(ctx, x, y - 7.5, w, 15, 4);
-    ctx.fillStyle = fill;
-    ctx.fill();
-    ctx.fillStyle = ink;
-    ctx.fillText(text, x + 4.5, y + 0.5);
-  };
-  const green = theme.dark ? '#56d364' : '#1a7f37';
-
-  /** Size of the faces, for the rings around them. */
-  const tipR = new Map<number, number>();
-
-  /** Name, pull request and distance to main, in front of the branch. False when that doesn't fit. */
-  const nameInFront = (i: number, tipX: number, y: number): boolean => {
-    const ch = chains[i];
-    const withFace = rowPx >= 24;
-    const lead = withFace ? FACE_R + 8 : r + 7;
-    const avail = Math.min(tipX - lead - 8, model.room[i] * col - lead - 4);
-    if (avail < 40) return false;
-    const pr = s.pulls.has(i) ? `#${s.pulls.get(i)}` : '';
-    ctx.font = `600 10.5px ${font}`;
-    const prW = pr ? ctx.measureText(pr).width + 14 : 0;
-    const headW = ch.isHead ? ctx.measureText('HEAD').width + 14 : 0;
-    ctx.font = `${ch.isMain || ch.isHead ? 700 : 600} ${withFace ? 12.5 : 11}px ${font}`;
-    const forName = Math.min(230, avail - prW - headW);
-    if (forName < Math.min(54, ctx.measureText(ch.name).width)) return false;
-    const name = truncate(ctx, ch.name, forName);
-    const nameW = ctx.measureText(name).width;
-    const right = tipX - lead;
-    let left = right - nameW - prW - headW;
-    const c = color(i);
-    const two = rowPx >= 32;
-    const ny = two ? y - 7 : y;
-    ctx.globalAlpha = alpha(i);
-    halo(name, left, ny, theme.fg);
-    ctx.font = `600 10.5px ${font}`;
-    if (pr) pill(pr, left + nameW + 5, ny, prW - 5, blend(green, theme.bg, 0.16), green);
-    if (ch.isHead) pill('HEAD', right - headW + 5, ny, headW - 5, c, inkOn(c));
-    if (two) {
-      const far = model.distances.of(i);
-      const { time } = commits[ch.tip];
-      const count = (n: number, word: string) => (n ? [`${n.toLocaleString('en')} ${word}`] : []);
-      const what = ch.isMain ? `${ch.size.toLocaleString('en')} commits` : far ? [...count(far.ahead, 'ahead'), ...count(far.behind, 'behind')].join(', ') : '';
-      ctx.font = `11px ${font}`;
-      // As much as fits: how far from main matters more than when.
-      const meta = [what && `${what} · ${shortTime(time)}`, what, relTime(time)].find((t) => t && ctx.measureText(t).width <= avail);
-      if (meta) {
-        const w = ctx.measureText(meta).width;
-        halo(meta, right - w, y + 9, theme.muted);
-        left = Math.min(left, right - w);
-      }
-    }
-    if (withFace) {
-      face(ch.tip, tipX, y, c);
-      tipR.set(ch.tip, FACE_R);
-    }
-    result.labels.push({ box: { x: left - 4, y: ny - 10, w: right - left + 6, h: two ? 30 : 20 }, chain: i });
-    return true;
-  };
-
-  /** Above the line: finished branches, and those whose tip is off to the left. The name stays in view. */
-  const nameAbove = (i: number, tipX: number, y: number): void => {
-    const ch = chains[i];
-    const done = isDone(i);
-    if (done ? donePx < 19 : rowPx < 22) return;
-    const x = Math.max(10, done ? sx(Math.max(ch.end, commits[ch.tip].gen)) + bendOf(i) * 2 : tipX + r + 4);
-    const space = Math.min(sx(ch.start) - 2 * bendOf(i), W) - x + (done ? 4 : -4);
-    if (space < 44) return;
-    ctx.font = `${ch.isMain ? 700 : done ? 400 : 600} ${done ? 11 : 12}px ${font}`;
-    const extra = ch.isHead ? ' (HEAD)' : s.pulls.has(i) ? ` #${s.pulls.get(i)}` : '';
-    const text = truncate(ctx, ch.name + extra, Math.min(space, 260));
-    const ty = y - (done ? 9 : 13);
-    ctx.globalAlpha = alpha(i);
-    halo(text, x, ty, done && !strong(i) ? theme.muted : theme.fg);
-    result.labels.push({ box: { x: x - 3, y: ty - 8, w: ctx.measureText(text).width + 6, h: 15 }, chain: i });
-  };
-
-  for (const i of order) {
-    const y = yOf(i);
-    const tipX = sx(commits[chains[i].tip].gen);
-    if (y < TIMELINE_H + 4 || y > H + 10 || tipX > W + 280 || sx(chains[i].start) < 0) continue;
-    if (isDone(i) || tipX < 8 || !nameInFront(i, tipX, y)) nameAbove(i, tipX, y);
-  }
-
-  // --- Rings: new since the last visit, selected, compared -------------------------------------
-  const ring = (i: number, extra: number, ink: string, dashed = false) => {
-    const { chain, gen } = commits[i];
-    const x = sx(gen);
-    const y = yOf(chain);
-    if (s.hidden.has(chain) || x < -20 || x > W + 20 || y < TIMELINE_H - 10) return;
-    ctx.globalAlpha = 1;
-    ctx.lineWidth = 1.7;
-    ctx.strokeStyle = ink;
-    if (dashed) ctx.setLineDash([3, 2.5]);
-    dot(x, y, (tipR.get(i) ?? (showDots ? Math.max(3.5, sizeOf(i)) : 2)) + extra);
-    ctx.stroke();
-    ctx.setLineDash([]);
-  };
-  if (s.fresh) {
-    for (let g = gLo; g <= gHi; g++) {
-      for (const i of model.byGen[g]) {
-        const { chain } = commits[i];
-        if (!s.fresh[i] || i === s.selected || s.hidden.has(chain)) continue;
-        if (showDots) ring(i, chains[chain].isMain && !tipR.has(i) ? 1.5 : 3, theme.accent);
-        else {
-          // Too close together for rings.
-          ctx.globalAlpha = 1;
-          dot(sx(g), yOf(chain), 2);
-          ctx.fillStyle = theme.accent;
-          ctx.fill();
-        }
-      }
-    }
-  }
-
-  // --- HEAD and uncommitted changes ----------------------------------------------------------------
-  const head = data.head >= 0 ? commits[data.head] : null;
-  if (head && !s.hidden.has(head.chain)) {
-    const x = sx(head.gen);
-    const y = yOf(head.chain);
-    if (x > -40 && x < W + 40 && y > TIMELINE_H - 20 && y < H + 20) {
-      const c = model.colors[head.chain];
-      let size = tipR.get(data.head);
-      if (size === undefined) {
-        size = Math.max(5, r + 2);
-        ctx.globalAlpha = 1;
-        dot(x, y, size);
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = commit === s.selected ? t.fg : withAlpha(c, 0.65);
+      ctx.stroke();
+      if (tag) {
         ctx.fillStyle = c;
-        ctx.fill();
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = theme.bg;
-        ctx.stroke();
+        ctx.fillText('◆', box.x + 7, box.y + 9);
       }
-      // The glow is an element behind the canvas, so it can pulse without drawing the map again.
-      result.head = { x, y, r: size + 6, color: c };
-      if (s.uncommitted > 0) {
-        ctx.font = `600 11px ${font}`;
-        const text = `${s.uncommitted.toLocaleString('en')} uncommitted`;
-        const box = { x: x - 7, y: y + size + 4, w: ctx.measureText(text).width + 14, h: 18 };
-        ctx.globalAlpha = 1;
-        roundRect(ctx, box.x, box.y, box.w, box.h, 5);
-        ctx.fillStyle = theme.bg;
-        ctx.fill();
-        ctx.setLineDash([3, 2.5]);
-        ctx.lineWidth = 1.2;
-        ctx.strokeStyle = c;
-        ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.fillStyle = theme.fg;
-        ctx.fillText(text, box.x + 7, box.y + 9.5);
-        result.work = box;
-      }
+      ctx.fillStyle = t.fg;
+      ctx.fillText(text, box.x + 7 + mark, box.y + 9);
     }
+    return below;
   }
-  if (s.selected >= 0) ring(s.selected, 3.5, theme.fg);
-  if (s.compare >= 0) ring(s.compare, 3.5, theme.accent, true);
 
-  // --- Other branches on a commit, and messages, once there is room ------------------------------------
-  if (cam.kx >= 0.9) {
-    const used: Rect[] = result.labels.map((l) => l.box);
-    if (result.work) used.push(result.work);
-    const free = (b: Rect) => !used.some((u) => b.x < u.x + u.w && b.x + b.w > u.x && b.y < u.y + u.h && b.y + b.h > u.y);
-    for (let g = gLo; g <= gHi; g++) {
-      for (const i of model.byGen[g]) {
-        const { chain, subject } = commits[i];
-        const y = yOf(chain);
-        if (s.hidden.has(chain) || y < TIMELINE_H || y > H || commitAlpha(i) < 0.5) continue;
-        const x = sx(g);
-        const below = y + (model.y[chain] < 0 ? donePx : rowPx) - 10;
-        let ty = y + (tipR.get(i) ?? 5) + 5;
-        if (result.work && i === data.head) ty = result.work.y + result.work.h + 3;
-        const own = chains[chain].name;
-        const refs = (model.refsAt.get(i) ?? []).filter((f) => f.kind !== 'tag' && f.name !== own && f.name.replace(/^[^/]+\//, '') !== own);
-        if (refs.length && ty + 15 < below) {
-          ctx.font = `11px ${font}`;
-          const text = truncate(ctx, refs[0].name + (refs.length > 1 ? ` +${refs.length - 1}` : ''), Math.max(110, Math.min(180, col * 2)));
-          const box = { x: x - 5, y: ty, w: ctx.measureText(text).width + 10, h: 15 };
-          if (free(box)) {
-            used.push(box);
-            ctx.globalAlpha = alpha(chain);
-            roundRect(ctx, box.x, box.y, box.w, box.h, 4);
-            ctx.fillStyle = theme.surface;
-            ctx.fill();
-            ctx.lineWidth = 1;
-            ctx.strokeStyle = theme.border;
-            ctx.stroke();
-            ctx.fillStyle = theme.muted;
-            ctx.fillText(text, x, ty + 8);
-            ty += 19;
-          }
-        }
-        const lines = Math.min(3, Math.floor((below - ty) / 13));
-        if (cam.kx < MESSAGES_AT || lines < 1) continue;
-        ctx.font = `11px ${font}`;
-        ctx.globalAlpha = alpha(chain);
-        const ink = i === s.hover || i === s.selected ? theme.fg : theme.muted;
-        wrap(ctx, subject, col - 14, lines).forEach((line, k) => halo(line, x - 4, ty + 7 + k * 13, ink));
+  /** What each commit says, once there is room. */
+  messages(below: Map<number, number>): void {
+    const { ctx, f } = this;
+    const { model, lanes, state: s, theme: t, cam } = f;
+    const { commits } = model.data;
+    if (cam.col < MESSAGES_AT) return;
+    ctx.font = `11px ${t.font}`;
+    for (const row of this.rowsOnScreen()) {
+      if (!lanes.people && this.finished(row)) continue;
+      const list = lanes.commits[row];
+      const [a, b] = this.range(list);
+      const y = this.y(row);
+      const end = y + lanes.rows.rowH - R - 1;
+      for (let k = a; k < b; k++) {
+        const i = list[k];
+        if (this.commitAlpha(i) < 0.3) continue;
+        const top = below.get(i) ?? y + R + 2;
+        const lines = Math.min(3, Math.floor((end - top) / LINE));
+        if (lines < 1) continue;
+        const x = this.xOf(i) - 7;
+        // Up to the next message in this row, which may be days away.
+        const next = Math.min(f.edge, k + 1 < list.length ? this.xOf(list[k + 1]) - 7 : Infinity);
+        ctx.globalAlpha = this.commitAlpha(i) < 0.5 ? 0.45 : 1;
+        const ink = i === s.selected || i === f.hover.commit ? t.fg : commits[i].parents.length > 1 ? t.muted : quietInk(t);
+        wrap(ctx, commits[i].subject, Math.min(210, next - x - 10), lines).forEach((line, n) => this.halo(line, x, top + LINE / 2 + 1 + n * LINE, ink));
       }
     }
   }
 
-  // --- Tags: flags under the dates ------------------------------------------------------------------------
-  if (model.tagged.length) {
-    ctx.globalAlpha = 0.88;
-    ctx.fillStyle = theme.bg;
-    ctx.fillRect(0, TIMELINE_H, W, TAGS_H + 2);
-  }
-  const onScreen = model.tagged.filter(({ commit }) => {
-    const x = sx(commits[commit].gen);
-    return x > 4 && x < W - 60 && !s.hidden.has(commits[commit].chain);
-  });
-  const rank = (t: Model['tagged'][number]) => (t.commit === s.hoverTag ? 0 : t.names.some(isRelease) ? 1 : 2);
-  const taken: [number, number][] = [];
-  ctx.font = `600 10.5px ${font}`;
-  for (const t of onScreen.sort((a, b) => rank(a) - rank(b))) {
-    const c = commits[t.commit];
-    const x = Math.round(sx(c.gen)) + 0.5;
-    const y = TIMELINE_H + 5;
-    const name = t.names.find(isRelease) ?? t.names[0];
-    const text = truncate(ctx, name + (t.names.length > 1 ? ` +${t.names.length - 1}` : ''), 150);
-    const w = ctx.measureText(text).width + 12;
-    if (taken.some(([a, b]) => x - 4 < b && x + w + 4 > a)) continue;
-    taken.push([x, x + w]);
-    const on = t.commit === s.hoverTag || t.commit === s.selected;
-    ctx.globalAlpha = 1;
-    ctx.strokeStyle = on ? theme.fg : theme.border;
-    ctx.lineWidth = 1;
+  // --- Dates --------------------------------------------------------------------------------------
+
+  headings(): void {
+    const { ctx, f, hits } = this;
+    const { theme: t, edge, cam, axis } = f;
+    ctx.save();
     ctx.beginPath();
-    ctx.moveTo(x, TIMELINE_H);
-    ctx.lineTo(x, on ? Math.max(y + 16, yOf(c.chain) - sizeOf(t.commit) - 3) : y + 20);
-    ctx.stroke();
-    roundRect(ctx, x, y, w, 16, [0, 4, 4, 0]);
-    ctx.fillStyle = on ? theme.fg : blend(theme.fg, theme.bg, 0.14);
-    ctx.fill();
-    ctx.fillStyle = on ? theme.bg : theme.fg;
-    ctx.fillText(text, x + 6, y + 8.5);
-    result.tags.push({ box: { x, y, w, h: 16 }, commit: t.commit });
-  }
+    ctx.rect(0, 0, edge - GAP, HEAD_H + 1);
+    ctx.clip();
+    ctx.globalAlpha = 1;
 
-  drawTimeline(ctx, timeline, s.axisActive);
-  return result;
-}
-
-/** Height of what lies on top of the map: the dates, and the tags when there are any. */
-export const headerHeight = (m: Model) => TIMELINE_H + (m.tagged.length ? TAGS_H : 0);
-
-/** Finds the commit nearest to a screen point, or -1. */
-export function pickCommit(m: Model, cam: Camera, hidden: Set<number>, px: number, py: number, radius = 12): number {
-  const { commits, maxGen } = m.data;
-  const col = COL_W * cam.kx;
-  if (cam.kx < DOTS_AT || !commits.length) return -1;
-  const center = Math.round(maxGen - (px - cam.tx) / col);
-  const span = Math.ceil(radius / col) + 1;
-  let best = -1;
-  let bestD = radius * radius;
-  for (let g = Math.max(0, center - span); g <= Math.min(maxGen, center + span); g++) {
-    for (const i of m.byGen[g]) {
-      const { chain } = commits[i];
-      if (hidden.has(chain)) continue;
-      const dx = (maxGen - g) * col + cam.tx - px;
-      const dy = m.y[chain] * cam.ky + cam.ty - py;
-      const d = dx * dx + dy * dy;
-      if (d < bestD) {
-        bestD = d;
-        best = i;
+    const over = OVER[hits.unit];
+    const strip = STRIP_H / 2 + 1;
+    ctx.font = `600 12px ${t.font}`;
+    ctx.fillStyle = t.fg;
+    if (over) {
+      // From right to left, so the newest one always has its place.
+      let free = edge;
+      for (const [s, x0, x1] of [...this.visible(stretches(axis, over))].reverse()) {
+        const text = overName(s.time, over);
+        const w = ctx.measureText(text).width;
+        // A date stays in view for as long as any of its cards do.
+        const x = Math.max(x0 + 10, Math.min(12, x1 - w - 10));
+        if (x + w > free) continue;
+        ctx.fillText(text, x, strip);
+        free = x - 16;
       }
+    } else {
+      const count = axis.days.reduce((n, d) => n + d.count, 0);
+      ctx.fillText(`${plural(count, 'commit')} since ${overName(axis.days[0].since, 'month')}`, 12, strip);
     }
-  }
-  return best;
-}
 
-/** Finds the branch whose line runs under a screen point, or -1. */
-export function pickBranch(m: Model, cam: Camera, hidden: Set<number>, px: number, py: number): number {
-  const { chains, commits, maxGen } = m.data;
-  const gen = maxGen - (px - cam.tx) / (COL_W * cam.kx);
-  let best = -1;
-  let bestD = 7;
-  chains.forEach((ch, i) => {
-    if (hidden.has(i) || gen < ch.start || gen > commits[ch.tip].gen + 0.5) return;
-    const d = Math.abs(m.y[i] * cam.ky + cam.ty - py);
-    if (d < bestD) {
-      bestD = d;
-      best = i;
+    let before: { time: number; x1: number } | null = null;
+    for (const [s, x0, x1, at] of this.visible()) {
+      const prev: { time: number; x1: number } | null = before ?? (at ? { time: this.list[at - 1].time, x1: this.x(this.list[at - 1].x1) } : null);
+      if (prev) this.nothing(prev.time, s.since, prev.x1, x0);
+      this.heading(s, x0, x1);
+      before = { time: s.time, x1 };
     }
-  });
-  return best;
+    // Rows slide under the dates.
+    if (cam.top > 0) {
+      ctx.fillStyle = withAlphaAny(t.fg, 0.14);
+      for (const [, x0, x1] of this.visible()) ctx.fillRect(x0 + 1, HEAD_H - 1, x1 - x0 - 2, 1);
+    }
+    ctx.restore();
+  }
+
+  /** How long nothing happened, in the space between two cards. */
+  private nothing(from: number, to: number, x0: number, x1: number): void {
+    const { ctx } = this;
+    ctx.font = `11px ${this.f.theme.font}`;
+    const text = [pause(from, to, false), pause(from, to, true)].find((p) => p && ctx.measureText(p).width + 6 < x1 - x0);
+    if (!text) return;
+    ctx.fillStyle = this.f.theme.muted;
+    ctx.textAlign = 'center';
+    ctx.fillText(text, (x0 + x1) / 2, STRIP_H + 14);
+    ctx.textAlign = 'left';
+  }
+
+  /** The date, how many commits, and whose. */
+  private heading(s: Stretch, x0: number, x1: number): void {
+    const { ctx, f } = this;
+    const { theme: t, edge } = f;
+    const pad = x1 - x0 < 60 ? 6 : 10;
+    const people = x1 - x0 > 128 ? this.painter.facesOf(s, f) : [];
+    const faces = Math.min(x1 - x0 > 240 ? 5 : 3, people.length);
+    const facesW = faces ? 18 + (faces - 1) * 14 : 0;
+    const room = x1 - x0 - pad * 2 - (faces ? facesW + 8 : 0);
+    /** The longest that fits, kept in view while its card slides out. */
+    const write = (options: string[], y: number): number => {
+      const text = options.find((o) => ctx.measureText(o).width <= room);
+      if (!text) return 0;
+      const w = ctx.measureText(text).width;
+      const x = Math.max(x0 + pad, Math.min(12, x1 - w - pad));
+      ctx.fillText(text, x, y);
+      return x + w;
+    };
+    ctx.font = `600 12.5px ${t.font}`;
+    ctx.fillStyle = t.fg;
+    const end = write(cardNames(s.time, this.hits.unit), STRIP_H + 14);
+    // Too narrow for a date: a number alone says nothing.
+    if (!end) return;
+    ctx.font = `11.5px ${t.font}`;
+    ctx.fillStyle = t.muted;
+    write([plural(s.count, 'commit'), s.count.toLocaleString('en')], STRIP_H + 29);
+    const right = Math.min(x1, edge - GAP) - pad;
+    if (right - facesW < end + 8) return;
+    // Whoever did most is on the left, on top of the others.
+    for (let k = faces - 1; k >= 0; k--) drawPerson(ctx, t, this.ground, people[k], f.photo(people[k].commit), right - facesW + 9 + k * 14, STRIP_H + 21);
+  }
 }
