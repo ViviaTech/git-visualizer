@@ -30,7 +30,9 @@ export type Hover =
   | { kind: 'branch'; index: number; x: number; y: number }
   | { kind: 'stub'; stub: Stub; x: number; y: number }
   | { kind: 'moon'; commit: PullCommit; x: number; y: number }
-  | { kind: 'work'; x: number; y: number };
+  | { kind: 'work'; x: number; y: number }
+  /** A short text of its own. */
+  | { kind: 'note'; title: string; meta: string; x: number; y: number };
 
 /** What was right-clicked. */
 export type ContextTarget = { kind: 'commit'; index: number } | { kind: 'chain'; index: number } | { kind: 'map' };

@@ -6,24 +6,30 @@ const TIGHTEST = 7;
 /** Room for one branch: its photo and some air. */
 const ONE_BRANCH = 32;
 /** The message never gets narrower than this because of the graph. */
-const MESSAGE = 150;
+const MESSAGE = 155;
 
 export interface Columns {
   label: number;
+  /** The author's name, when there is room for it. */
+  author: number;
   changes: number;
   date: number;
   /** Show the number of changed lines next to the bar. */
   count: boolean;
-  /** "2y" instead of "28 Jun 2019". */
+  /** "Jun 2019" instead of "28 Jun 2019". */
   shortDate: boolean;
 }
 
-/** Depends only on the width of the list, so columns never come and go while you scroll. */
-export function columnsFor(width: number): Columns {
+/**
+ * Depends only on the width of the list and `names`, the room its longest branch
+ * name needs, so columns never come and go while you scroll.
+ */
+export function columnsFor(width: number, names = Infinity): Columns {
   return {
-    label: Math.round(Math.max(96, Math.min(210, width * 0.24))),
+    label: Math.round(Math.min(Math.max(96, Math.min(230, width * 0.24)), Math.max(64, names))),
+    author: width >= 860 ? 132 : 0,
     changes: width >= 640 ? 104 : width >= 540 ? 60 : 0,
-    date: width >= 640 ? 108 : width >= 540 ? 86 : 52,
+    date: width >= 540 ? 88 : 58,
     count: width >= 640,
     shortDate: width < 540,
   };
@@ -36,7 +42,7 @@ export interface GraphSize {
 
 /** Room for `branches` side by side. */
 export function graphSize(branches: number, width: number, c: Columns): GraphSize {
-  const most = Math.min(Math.max(110, width * 0.3), width - c.label - c.changes - c.date - MESSAGE);
+  const most = Math.min(Math.max(110, width * 0.3), width - c.label - c.author - c.changes - c.date - MESSAGE);
   const full = ONE_BRANCH + (branches - 1) * BRANCH_GAP;
   const w = Math.max(ONE_BRANCH, Math.min(full, most));
   return { width: w, gap: branches > 1 ? Math.max(TIGHTEST, (w - ONE_BRANCH) / (branches - 1)) : BRANCH_GAP };

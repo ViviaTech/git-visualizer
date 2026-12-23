@@ -1,4 +1,5 @@
-/** Keyboard shortcuts and a short guide to reading the map. */
+/** Keyboard shortcuts and a short guide to reading each view. */
+import type { Settings } from '../../core/settings';
 import { Icon } from './icons';
 
 const KEYS: [string, string][] = [
@@ -17,8 +18,24 @@ const KEYS: [string, string][] = [
   ['[  /  ]', 'Squeeze / stretch time'],
   ['←  →  ↑  ↓', 'From the selected commit to the next; with nothing selected, move around'],
   ['V', 'Next view: list, map, galaxy'],
-  ['↑ / ↓ (list)', 'Previous / next commit'],
-  ['Page Up / Page Down, Home / End (list)', 'Jump a screen, or to the newest / oldest commit'],
+  ['N', 'Next commit that is new since your last visit'],
+  ['B', 'Show or hide the branch list'],
+  ['A', 'Show commits by one person'],
+  ['Esc', 'Stop comparing, close panels, clear focus and filters'],
+];
+
+const LIST_KEYS: [string, string][] = [
+  ['Click a commit', 'Show its details; click it again to close them'],
+  ['Click a branch', 'Show only that branch; click it again to stop'],
+  ['Ctrl + click a commit', 'Compare it with the selected commit'],
+  ['Right-click', 'Actions: copy, compare, branch, tag, check out, merge'],
+  ['↑  /  ↓', 'Previous / next commit'],
+  ['Page Up  /  Page Down', 'Jump a screen'],
+  ['Home  /  End', 'Newest / oldest commit'],
+  ['/  or  Ctrl+F', 'Search branches and commits'],
+  ['H', 'Go to HEAD (where you are)'],
+  ['0', 'Back to the top'],
+  ['V', 'Next view: list, map, galaxy'],
   ['N', 'Next commit that is new since your last visit'],
   ['B', 'Show or hide the branch list'],
   ['A', 'Show commits by one person'],
@@ -49,6 +66,26 @@ const GALAXY_KEYS: [string, string][] = [
   ['B', 'Show or hide the branch list'],
   ['Esc', 'Stop comparing, close panels, clear focus and filters'],
 ];
+
+const LIST_GUIDE = (
+  <ul class="guide">
+    <li>
+      <strong>Newest is at the top.</strong> Each card is a day. In a quieter repository it’s a week, a month or a year. The faces are whoever committed then.
+    </li>
+    <li>
+      <strong>Each colour is a branch</strong>: its name, its line, and the mark in front of its commits. Merged branches are greyer.
+    </li>
+    <li>
+      <strong>The solid name is HEAD</strong>, where you are. A dashed ring on top means you have uncommitted changes.
+    </li>
+    <li>
+      <strong>A small dot is a merge.</strong> <strong>+2</strong> next to a name means two more branches or tags are on that commit. Hover it to see which.
+    </li>
+    <li>
+      <strong>The bar is how much changed</strong>: green for lines added, red for lines deleted.
+    </li>
+  </ul>
+);
 
 const MAP_GUIDE = (
   <ul class="guide">
@@ -123,21 +160,23 @@ const PULLS_GUIDE = (
   </ul>
 );
 
-export function Help({ galaxy, pulls, onClose }: { galaxy: boolean; pulls: boolean; onClose(): void }) {
+export function Help({ view, pulls, onClose }: { view: Settings['view']; pulls: boolean; onClose(): void }) {
+  const guide = { list: LIST_GUIDE, map: MAP_GUIDE, galaxy: pulls ? PULLS_GUIDE : GALAXY_GUIDE }[view];
+  const keys = { list: LIST_KEYS, map: KEYS, galaxy: GALAXY_KEYS }[view];
   return (
     <div class="modal-backdrop" onClick={onClose}>
       <div class="modal" role="dialog" aria-modal="true" aria-label="How to use Git Graph" onClick={(e) => e.stopPropagation()}>
         <header>
-          <h2>{galaxy ? 'How to read the galaxy' : 'How to read the map'}</h2>
+          <h2>{`How to read the ${view}`}</h2>
           <button class="icon-btn" onClick={onClose} aria-label="Close">
             <Icon name="close" />
           </button>
         </header>
         <div class="modal-body">
-          {galaxy ? (pulls ? PULLS_GUIDE : GALAXY_GUIDE) : MAP_GUIDE}
+          {guide}
           <table class="keys">
             <tbody>
-              {(galaxy ? GALAXY_KEYS : KEYS).map(([k, v]) => (
+              {keys.map(([k, v]) => (
                 <tr key={k}>
                   <td>
                     <kbd>{k}</kbd>
