@@ -70,6 +70,7 @@ export class MapController {
   private work: Rect | null = null;
   private headVisible = false;
   private dirty = true;
+  private paused = false;
   private raf = 0;
   private lastStatus = '';
   private drag: { x: number; y: number; moved: number; axis: boolean } | null = null;
@@ -148,6 +149,12 @@ export class MapController {
     this.canvas.height = Math.round(this.H * this.dpr);
     this.canvas.style.width = `${this.W}px`;
     this.canvas.style.height = `${this.H}px`;
+    this.dirty = true;
+  }
+
+  /** Stops drawing while another view covers the map. */
+  setPaused(paused: boolean): void {
+    this.paused = paused;
     this.dirty = true;
   }
 
@@ -391,6 +398,7 @@ export class MapController {
   }
 
   private frame(now: number): void {
+    if (this.paused) return;
     const moving = this.cam.step(now);
     const m = this.model;
     if (!m || !(this.dirty || moving || (this.headVisible && !this.reducedMotion))) return;
