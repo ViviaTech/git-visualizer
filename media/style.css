@@ -643,7 +643,7 @@ kbd {
   text-align: left;
 }
 
-/* The branches grow out of main's line, like on the map. */
+/* The branches grow out of main's line, as on the map. */
 .rail {
   flex-shrink: 0;
   fill: none;
@@ -663,7 +663,7 @@ kbd {
   stroke: none;
 }
 
-/* An open circle is a merge, on the map too. */
+/* An open circle: it was merged. */
 .side-row.done .node {
   fill: var(--frame);
   stroke: color-mix(in oklab, var(--c) 60%, var(--muted));
@@ -865,44 +865,277 @@ kbd {
   cursor: grabbing !important;
 }
 
+/* The map fills the stage, except for the strip with all of history below it. */
+.map-host {
+  position: absolute;
+  inset: 0 0 52px;
+  overflow: hidden;
+}
+
+.map-host.dragging canvas {
+  cursor: grabbing !important;
+}
+
 canvas.map {
-  position: relative;
+  position: absolute;
   display: block;
 }
 
-/* Glows behind HEAD. It pulses for ten seconds when it comes into view, then rests: an endless
-   animation keeps the graphics card busy. The map itself only draws when something changes. */
-.head-glow {
+/* Where every line ends. The card behind the names is drawn on the canvas, with the others. */
+.names-head,
+.names {
   position: absolute;
-  left: -12px;
-  top: -12px;
-  width: 24px;
+  cursor: default;
+}
+
+.names-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.names-head strong {
+  padding: 0 4px;
+  font-weight: 600;
+}
+
+.kind {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--r);
+}
+
+.kind .icon {
+  color: var(--muted);
+}
+
+.kind:hover {
+  background: var(--hover);
+}
+
+.kind[aria-pressed='false'] {
+  color: var(--muted);
+}
+
+.kind-count {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.names {
+  bottom: 0;
+  container: names / inline-size;
+  overflow: hidden auto;
+  scrollbar-width: none;
+  touch-action: pan-y;
+}
+
+.names-in {
+  position: relative;
+}
+
+.names-title {
+  position: absolute;
+  left: 12px;
+  right: 8px;
+  height: 34px;
+  padding-top: 13px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  color: var(--muted);
+}
+
+.name-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+}
+
+.name-main {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: var(--r);
+  text-align: left;
+}
+
+.name-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.name-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* The same label as in the list. */
+.pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  background: var(--plate);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.pill > span,
+.name-person > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pill b {
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.name-row.lit .pill,
+.name-main[aria-pressed='true'] .pill {
+  border-color: var(--fg);
+}
+
+.name-person {
+  min-width: 0;
+  display: flex;
+  font-weight: 600;
+}
+
+.name-about {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  line-height: 14px;
+  color: color-mix(in oklab, var(--muted) 80%, var(--fg));
+  font-variant-numeric: tabular-nums;
+}
+
+.name-row:not(:has(.name-person)) .name-about {
+  padding-left: 9px;
+}
+
+.name-new {
+  margin-right: 6px;
+  font-weight: 600;
+  color: var(--link);
+}
+
+.name-row.faded .name-main {
+  opacity: 0.5;
+}
+
+.name-row.faded.lit .name-main {
+  opacity: 1;
+}
+
+/* Other branches change the same files. */
+.name-shared {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  height: 20px;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.name-shared.one {
+  color: inherit;
+}
+
+/* The name needs the room. The panel of a branch says it too. */
+@container names (max-width: 160px) {
+  .name-shared {
+    display: none;
+  }
+}
+
+/* Takes the place of the badge, so nothing moves. */
+.name-more {
+  position: absolute;
+  right: 8px;
+  opacity: 0;
+}
+
+.name-row:is(:hover, :focus-within) .name-more {
+  opacity: 1;
+}
+
+.name-row:is(:hover, :focus-within) .name-shared {
+  visibility: hidden;
+}
+
+.name-row:is(:hover, :focus-within):not(:has(.name-shared)) .name-text {
+  padding-right: 24px;
+}
+
+/* All of history, and what of it the map shows. */
+.map-bar {
+  position: absolute;
+  inset: auto 0 0;
+  height: 52px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-right: 8px;
+  background: var(--bar);
+  border-top: 1px solid var(--line);
+  cursor: default;
+}
+
+.map-bar .seg button {
   height: 24px;
+  padding: 0 10px;
 }
 
-.head-glow::before {
-  content: '';
+.overview {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+}
+
+.overview canvas {
   position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  background: currentColor;
-  opacity: 0.18;
-  animation: glow 1.2s ease-in-out 8 alternate;
+  display: block;
 }
 
-@keyframes glow {
-  from {
-    transform: scale(0.88);
-  }
-  to {
-    transform: scale(1.12);
-  }
+.stage:not(.map-mode) :is(.map-host, .map-bar) {
+  display: none;
 }
 
 .map-controls {
   position: absolute;
   right: 10px;
-  top: 78px;
+  top: 10px;
   display: flex;
   flex-direction: column;
   padding: 3px;
@@ -926,85 +1159,10 @@ canvas.map {
   pointer-events: none;
 }
 
-/* Kinds of branches, to show or hide. */
-.map-legend {
-  position: absolute;
-  left: 10px;
-  bottom: 10px;
-  display: flex;
-  gap: 2px;
-  padding: 3px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  box-shadow: var(--lift-2);
-  font-size: 12px;
-  cursor: default;
-}
-
-.map-legend button {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  height: 28px;
-  padding: 0 10px 0 8px;
-  border-radius: 5px;
-  white-space: nowrap;
-}
-
-.map-legend button:hover {
-  background: var(--hover);
-}
-
-.map-legend .off {
-  color: var(--muted);
-  text-decoration: line-through;
-}
-
-.map-legend .off .mk {
-  opacity: 0.4;
-}
-
-.mk path {
-  fill: none;
-  stroke-width: 2.5;
-  stroke-linecap: round;
-}
-
-.mk path.mk-merged {
-  stroke-width: 1.5;
-}
-
-.mk-active {
-  stroke: var(--link);
-  fill: var(--link);
-}
-
-.mk-quiet,
-.mk-merged {
-  stroke: var(--muted);
-  fill: var(--muted);
-}
-
-.minimap[hidden] {
-  display: none;
-}
-
-.minimap {
-  position: absolute;
-  right: 10px;
-  bottom: 10px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  cursor: pointer;
-  box-shadow: var(--lift-2);
-}
-
 .stage-chips {
   position: absolute;
   left: 50%;
-  bottom: 60px;
+  bottom: 64px;
   transform: translateX(-50%);
   display: flex;
   flex-direction: column;
@@ -2134,15 +2292,6 @@ canvas.map {
   pointer-events: none;
 }
 
-.stage.list-mode .map,
-.stage.list-mode .head-glow,
-.stage.galaxy-mode .head-glow,
-.stage.list-mode .map-controls,
-.stage.list-mode .minimap,
-.stage.list-mode .zoom-chip {
-  display: none;
-}
-
 .stage.list-mode .stage-chips {
   bottom: 16px;
   z-index: 2;
@@ -2184,15 +2333,6 @@ canvas.map {
   inset: 0;
   width: 100%;
   height: 100%;
-}
-
-.stage.galaxy-mode .map,
-.stage.galaxy-mode .minimap {
-  display: none;
-}
-
-.stage.galaxy-mode .map-controls {
-  top: 10px;
 }
 
 .stage.galaxy-mode .stage-chips {
@@ -2491,6 +2631,116 @@ canvas.map {
   }
 }
 
+/* ---------- Branch details ---------- */
+.b-faces {
+  display: flex;
+  flex-shrink: 0;
+}
+
+.b-faces .avatar + .avatar {
+  margin-left: -12px;
+}
+
+.b-faces .avatar {
+  outline: 2px solid var(--frame);
+  background-color: color-mix(in oklab, hsl(var(--h, 214) 45% 45%) 30%, var(--frame));
+}
+
+.b-far {
+  margin: 0 0 12px;
+}
+
+.b-merge {
+  display: flex;
+  gap: 8px;
+  margin: 0 0 12px -6px;
+  padding: 6px;
+  border-radius: var(--r);
+  text-align: left;
+  line-height: 1.4;
+}
+
+.b-merge .icon {
+  margin-top: 2px;
+  color: var(--c);
+}
+
+.b-merge:hover,
+.b-list button:hover {
+  background: var(--hover);
+}
+
+.b-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.b-actions .btn {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.b-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.b-list button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: calc(100% + 6px);
+  min-height: 30px;
+  margin-left: -6px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  text-align: left;
+}
+
+.b-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.b-text span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.b-sub,
+.b-when {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.b-when {
+  font-variant-numeric: tabular-nums;
+}
+
+.b-more {
+  margin: 4px 0 0;
+  font-size: 12px;
+}
+
+.b-shared,
+.b-list + .b-files,
+.b-more + .b-files {
+  margin-top: 16px;
+}
+
+.b-shared {
+  margin: 0 0 16px;
+}
+
 /* The original commits of a pull request. */
 .d-squashed {
   margin-bottom: 12px;
@@ -2592,8 +2842,12 @@ canvas.map {
     display: none;
   }
 
-  .stage:has(.map-legend) .minimap,
-  .map-legend .mk {
+  /* Scrolling does the same. */
+  .map-bar .zoom-step {
+    display: none;
+  }
+
+  .map-bar .seg button .seg-name {
     display: none;
   }
 

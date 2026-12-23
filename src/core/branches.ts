@@ -75,3 +75,17 @@ export class Distances {
     return out;
   }
 }
+
+/** The newest commit that both have, or -1 when they have none in what was loaded. */
+export function mergeBase(data: GraphData, a: number, b: number): number {
+  const { commits } = data;
+  // Parents come before their children, so walking back from the newest finds the base first.
+  const side = new Uint8Array(Math.max(a, b) + 1);
+  side[a] |= 1;
+  side[b] |= 2;
+  for (let i = side.length - 1; i >= 0; i--) {
+    if (side[i] === 3) return i;
+    if (side[i]) for (const p of commits[i].parents) side[p] |= side[i];
+  }
+  return -1;
+}

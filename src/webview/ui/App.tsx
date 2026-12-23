@@ -1,6 +1,7 @@
 /** The whole webview: toolbar, branch list, map and commit details. */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { computeLayout } from '../../core/layout';
+import { findOverlaps, openRanges, rangeKey, rangeOf } from '../../core/overlap';
 import type { HostMessage } from '../../core/protocol';
 import { DEFAULT_PREFS, type Settings } from '../../core/settings';
 import type { News } from '../../core/visits';
@@ -11,14 +12,15 @@ import type { Replay } from '../galaxy/replay';
 import { ListView } from '../list/listView';
 import { MapController, type ContextTarget, type Hover } from '../map/controller';
 import { buildModel } from '../map/model';
+import type { Kind } from '../map/names';
 import { readTheme } from '../map/theme';
+import { Branch } from './Branch';
 import { Compare } from './Compare';
 import { Details } from './Details';
 import { plural } from './format';
 import { Help } from './Help';
 import { Icon } from './icons';
 import { Legend } from './Legend';
-import { MapLegend } from './MapLegend';
 import { ContextMenu, type MenuItem } from './Menu';
 import { NewsChip, useFresh } from './News';
 import { PeoplePopover, people, personKey } from './People';
@@ -32,6 +34,8 @@ import { loadSettings, openRepoSettings, post, saveSettings } from './vscode';
 
 type Status = { kind: 'loading' } | { kind: 'ready' } | { kind: 'error'; message: string };
 const VIEWS: Settings['view'][] = ['list', 'map', 'galaxy'];
+/** Branches that only a tag keeps are done, like merged ones. */
+const kindOf = (state: string): Kind | null => (state === 'quiet' ? 'quiet' : state === 'merged' || state === 'loose' ? 'merged' : null);
 /** Below this width the toolbar, branch list and details take less room. The stylesheet has the same number. */
 const NARROW = '(max-width: 760px)';
 type MenuState = { target: ContextTarget; x: number; y: number } | null;
@@ -99,30 +103,25 @@ export function App() {
     return () => mo.disconnect();
   }, []);
 
-  const stageRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const miniRef = useRef<HTMLCanvasElement>(null);
-  const glowRef = useRef<HTMLDivElement>(null);
+  const mapHost = useRef<HTMLDivElement>(null);
+  const stripHost = useRef<HTMLDivElement>(null);
   const ctrl = useRef<MapController | null>(null);
   const listHost = useRef<HTMLDivElement>(null);
   const list = useRef<ListView | null>(null);
   const [stats, setStats] = useState<Map<string, [number, number]>>(new Map());
   const [avatars, setAvatars] = useState<Map<string, string | null>>(new Map());
 
-  const update = (patch: Partial<Settings>) =>
+  const update = (patch: Partial<Settings> | ((now: Settings) => Partial<Settings>)) =>
     setSettings((s) => {
-      const next = { ...s, ...patch };
+      const next = { ...s, ...(typeof patch === 'function' ? patch(s) : patch) };
       saveSettings(s, next);
       return next;
     });
 
-  // --- Layout is computed here, so toggles like "shorten lines" are instant ---
+  // --- Layout is computed here, so every view can share it ---
   // The payload also changes with the number of uncommitted files; the history doesn't.
   const snapshot = payload?.snapshot ?? null;
-  const graph = useMemo(
-    () => (payload ? computeLayout(payload.snapshot, payload.repoName, { shorten: settings.shorten }) : null),
-    [snapshot, settings.shorten],
-  );
+  const graph = useMemo(() => (payload ? computeLayout(payload.snapshot, payload.repoName) : null), [snapshot]);
   const model = useMemo(() => (graph ? buildModel(graph, dark) : null), [graph, dark]);
   const hidden = useMemo(() => {
     const set = new Set<number>();
@@ -133,7 +132,7 @@ export function App() {
   const mapHidden = useMemo(() => {
     if (!model || !settings.mapOff.length) return hidden;
     const set = new Set(hidden);
-    model.states.forEach((s, i) => settings.mapOff.includes(s) && !model.data.chains[i].isHead && set.add(i));
+    model.states.forEach((s, i) => settings.mapOff.includes(kindOf(s) ?? '') && !model.data.chains[i].isHead && set.add(i));
     return set;
   }, [model, hidden, settings.mapOff]);
 
@@ -187,6 +186,32 @@ export function App() {
   };
   useEffect(askCompare, [compareKey]);
 
+  // --- What one branch changed, and which others change the same files. Only the map shows it ---
+  const isMap = settings.view === 'map';
+  /** The branch in the panel on the right. */
+  const branch = isMap && graph && selected < 0 && graph.chains[focus] ? focus : -1;
+  const branchRange = useMemo(() => {
+    if (!model || branch < 0) return null;
+    const { data, ends, states } = model;
+    const into = states[branch] === 'merged' ? data.commits[ends.into[branch]] : undefined;
+    return rangeOf(data, branch, into?.parents[0]);
+  }, [model, branch]);
+  const branchKey = branchRange ? rangeKey(branchRange) : '';
+  const askBranch = () => {
+    if (branchRange && !compares.has(branchKey)) ask(branchKey, { type: 'compare', from: branchRange.from, to: branchRange.to });
+  };
+  useEffect(askBranch, [branchKey]);
+  const [touched, setTouched] = useState<Map<string, string[]>>(new Map());
+  const askedTouched = useRef(new Set<string>());
+  const ranges = useMemo(() => (isMap && model ? openRanges(model.data, model.states, focus) : []), [isMap, model, focus]);
+  useEffect(() => {
+    const missing = ranges.filter((r) => !askedTouched.current.has(rangeKey(r)));
+    if (!missing.length) return;
+    missing.forEach((r) => askedTouched.current.add(rangeKey(r)));
+    post({ type: 'touched', ranges: missing.map(({ from, to }) => ({ from, to })) });
+  }, [ranges]);
+  const overlaps = useMemo(() => (graph ? findOverlaps(graph, ranges, touched) : new Map()), [graph, ranges, touched]);
+
   /** The selection right now, also before the page has caught up: keys can come faster than that. */
   const selectedNow = useRef(selected);
   selectedNow.current = selected;
@@ -209,7 +234,7 @@ export function App() {
 
   // --- Map controller -------------------------------------------------------------
   useEffect(() => {
-    const c = new MapController(stageRef.current!, canvasRef.current!, miniRef.current!, glowRef.current!, {
+    const c = new MapController(mapHost.current!, stripHost.current!, {
       onSelect: select,
       onCompare: compareWith,
       onContext: (target, x, y) => {
@@ -220,20 +245,22 @@ export function App() {
       onHover: setHover,
       onOpenChanges: () => post({ type: 'openChanges' }),
       onNeedPhotos: (people) => post({ type: 'avatars', people }),
+      onPerson: (key) => update({ author: key }),
+      onKind: (kind) => update(({ mapOff: off }) => ({ mapOff: off.includes(kind) ? off.filter((k) => k !== kind) : [...off, kind] })),
       personKey,
     });
     ctrl.current = c;
     return () => c.dispose();
   }, []);
 
-  // A new model from the same history (theme change, "shorten lines" toggle)
-  // keeps the camera where it is. Only fresh history may reset it.
+  // A new model from the same history (the theme changed) keeps the camera where it is.
+  // Only fresh history may reset it.
   const lastSnapshot = useRef<typeof snapshot>(null);
   useEffect(() => {
     if (!model) return;
     const same = lastSnapshot.current === snapshot;
     lastSnapshot.current = snapshot;
-    ctrl.current?.setModel(model, keepView || same, { ...mapState(), hidden: mapHidden });
+    ctrl.current?.setModel(model, keepView || same, flatState());
   }, [model]);
 
   const mapState = () => ({
@@ -248,13 +275,22 @@ export function App() {
     pulls: pullNumbers,
     fresh: fresh?.mask ?? null,
   });
+  const flatState = () => ({
+    ...mapState(),
+    hidden: mapHidden,
+    byPeople: settings.mapRows === 'people',
+    people: personList,
+    author,
+    off: settings.mapOff,
+    overlaps,
+  });
   /** Where to go once a kind of branch that was off is back on the map. */
   const flyNext = useRef<(() => void) | null>(null);
   useEffect(() => {
-    ctrl.current?.setState({ ...mapState(), hidden: mapHidden });
+    ctrl.current?.setState(flatState());
     flyNext.current?.();
     flyNext.current = null;
-  }, [focus, selected, compare, mapHidden, settings.dimMerged, payload?.uncommitted, masks, pullNumbers, fresh]);
+  }, [focus, selected, compare, mapHidden, settings.dimMerged, settings.mapRows, payload?.uncommitted, masks, pullNumbers, fresh, overlaps]);
   useEffect(() => ctrl.current?.setPhotos(avatars), [avatars]);
 
   // --- List view ---------------------------------------------------------------------
@@ -425,6 +461,7 @@ export function App() {
         if (!m.news.hashes.length) setOnlyNew(false);
       } else if (m.type === 'details') setDetails((d) => new Map(d).set(m.details.hash, m.details));
       else if (m.type === 'compare') setCompares((d) => new Map(d).set(`${m.result.from}..${m.result.to}`, m.result));
+      else if (m.type === 'touched') setTouched((d) => new Map([...d, ...Object.entries(m.files)]));
       else if (m.type === 'failed') setFailures((f) => new Map(f).set(m.key, m.message));
       else if (m.type === 'repoSettings') {
         setNews(null);
@@ -462,9 +499,10 @@ export function App() {
   /** Goes somewhere on the map or in the galaxy. When the map leaves that kind of branch out, it comes back first. */
   const flyTo = (chain: number, go: () => void) => {
     const { states, off } = offRef.current;
-    if (viewRef.current !== 'map' || !off.includes(states[chain]) || graphRef.current?.chains[chain].isHead) return go();
+    const kind = kindOf(states[chain]);
+    if (viewRef.current !== 'map' || !kind || !off.includes(kind) || graphRef.current?.chains[chain].isHead) return go();
     flyNext.current = go;
-    update({ mapOff: off.filter((k) => k !== states[chain]) });
+    update({ mapOff: off.filter((k) => k !== kind) });
   };
   const focusChain = useCallback((i: number, fly = true) => {
     setFocus(i);
@@ -590,16 +628,20 @@ export function App() {
     return items;
   };
 
+  const rowsItem = (): MenuItem =>
+    settings.mapRows === 'people'
+      ? { label: 'A row for each branch', icon: 'branch', run: () => update({ mapRows: 'branches' }) }
+      : { label: 'A row for each person', icon: 'people', run: () => update({ mapRows: 'people' }) };
+
   const mapMenu = (): MenuItem[] => [
     { label: 'Go to HEAD', icon: 'target', hint: 'H', run: goHead },
     { label: 'Show everything', icon: 'fit', hint: '0', run: () => viewer()?.fitAll() },
-    ...(isGalaxy ? [] : [{ label: 'Fit time to width', icon: 'fitTime', run: () => ctrl.current?.fitTime() }]),
+    ...(isMap ? [rowsItem()] : []),
   ];
 
   /** What the toolbar has no room for in a narrow tab. */
   const moreMenu = (): MenuItem[] => [
     { label: settings.dimMerged ? 'Show merged branches in full colour' : 'Fade merged branches', icon: 'fade', run: () => update({ dimMerged: !settings.dimMerged }) },
-    ...(settings.view === 'map' ? [{ label: settings.shorten ? 'Draw long lines in full' : 'Shorten long lines', icon: 'scissors', run: () => update({ shorten: !settings.shorten }) }] : []),
     { label: 'Refresh', icon: 'refresh', run: () => post({ type: 'refresh' }) },
     'sep',
     { label: `How to read the ${settings.view}`, icon: 'help', hint: '?', run: () => setHelp(true) },
@@ -633,8 +675,6 @@ export function App() {
         '+': () => viewer()?.zoom(1.5),
         '=': () => viewer()?.zoom(1.5),
         '-': () => viewer()?.zoom(1 / 1.5),
-        ']': () => c?.stretchTime(1.5),
-        '[': () => c?.stretchTime(1 / 1.5),
         '0': () => (isList ? list.current?.scrollToTop() : viewer()?.fitAll()),
         v: nextView,
         V: nextView,
@@ -648,8 +688,8 @@ export function App() {
         a: () => setPopover('people'),
         A: () => setPopover('people'),
         ...(isGalaxy && { p: () => replay?.toggle(), P: () => replay?.toggle() }),
-        ArrowLeft: () => (isGalaxy ? step(1) : isList ? undefined : arrow('newer', 90, 0)),
-        ArrowRight: () => (isGalaxy ? step(-1) : isList ? undefined : arrow('older', -90, 0)),
+        ArrowLeft: () => (isGalaxy ? step(1) : isList ? undefined : arrow('older', 90, 0)),
+        ArrowRight: () => (isGalaxy ? step(-1) : isList ? undefined : arrow('newer', -90, 0)),
         ArrowUp: () => (isList || isGalaxy ? step(-1) : arrow('up', 0, 90)),
         ArrowDown: () => (isList || isGalaxy ? step(1) : arrow('down', 0, -90)),
         ...(isList && {
@@ -724,12 +764,48 @@ export function App() {
           onFocus={(i) => focusChain(i)}
         />
       )}
+      {branch >= 0 && model && (
+        <Branch
+          model={model}
+          index={branch}
+          pull={matched.get(branch)}
+          fresh={fresh?.perChain.get(branch) ?? 0}
+          range={branchRange}
+          result={compares.get(branchKey)}
+          error={failures.get(branchKey)}
+          onRetry={askBranch}
+          overlaps={overlaps.get(branch) ?? []}
+          avatars={avatars}
+          actions={chainMenu(branch)}
+          onClose={() => setFocus(-1)}
+          onGoTo={goToCommit}
+          onFocus={(i) => focusChain(i)}
+        />
+      )}
+    </>
+  );
+
+  /** To zoom on the map and in the galaxy. */
+  const zoomButtons = (
+    <>
+      <button class="icon-btn zoom-step" title="Zoom in (+)" aria-label="Zoom in" onClick={() => viewer()?.zoom(1.5)}>
+        <Icon name="plus" />
+      </button>
+      <button class="icon-btn zoom-step" title="Zoom out (−)" aria-label="Zoom out" onClick={() => viewer()?.zoom(1 / 1.5)}>
+        <Icon name="minus" />
+      </button>
+      <button class="icon-btn" title="Show everything (0)" aria-label="Show everything" onClick={() => viewer()?.fitAll()}>
+        <Icon name="fit" />
+      </button>
+      <button class="icon-btn" title="Go to HEAD (H)" aria-label="Go to HEAD" onClick={goHead}>
+        <Icon name="target" />
+      </button>
     </>
   );
 
   return (
     <div
-      class={`app ${sidebar && !narrow ? 'with-side' : ''} ${selected >= 0 && graph && !isGalaxy ? 'with-details' : ''}`}
+      class={`app ${sidebar && !narrow ? 'with-side' : ''} ${(selected >= 0 && graph && !isGalaxy) || branch >= 0 ? 'with-details' : ''}`}
       style={{ '--glow': glow ?? 'transparent', '--side-w': `${sideWidth}px` }}
     >
       <header class="toolbar">
@@ -766,7 +842,7 @@ export function App() {
             <Icon name="list" size={14} />
             <span class="seg-name">List</span>
           </button>
-          <button class={settings.view === 'map' ? 'on' : ''} aria-pressed={settings.view === 'map'} aria-label="Map" title="Pan and zoom the history (V)" onClick={() => update({ view: 'map' })}>
+          <button class={isMap ? 'on' : ''} aria-pressed={isMap} aria-label="Map" title="Branches side by side, on a line of time (V)" onClick={() => update({ view: 'map' })}>
             <Icon name="map" size={14} />
             <span class="seg-name">Map</span>
           </button>
@@ -848,16 +924,6 @@ export function App() {
         ) : (
           <div class="tool-group" role="group" aria-label="Map options">
             <button
-              hidden={settings.view !== 'map'}
-              class={`icon-btn ${settings.shorten ? 'on' : ''}`}
-              title={settings.shorten ? 'Long lines are shortened (click to draw them in full)' : 'Shorten long lines'}
-              aria-pressed={settings.shorten}
-              aria-label="Shorten long lines"
-              onClick={() => update({ shorten: !settings.shorten })}
-            >
-              <Icon name="scissors" />
-            </button>
-            <button
               class={`icon-btn ${settings.dimMerged ? 'on' : ''}`}
               title={settings.dimMerged ? 'Merged branches are faded (click to show them in full colour)' : 'Fade merged branches'}
               aria-pressed={settings.dimMerged}
@@ -914,36 +980,32 @@ export function App() {
         />
       )}
 
-      <main class={`stage ${isList ? 'list-mode' : ''} ${isGalaxy ? 'galaxy-mode' : ''}`} ref={stageRef}>
+      <main class={`stage ${settings.view}-mode`}>
         {isList && <div key="list" class="list-host" ref={listHost} />}
         {isGalaxy && <div key="galaxy" class="galaxy-host" ref={galaxyHost} />}
-        <div ref={glowRef} class="head-glow" hidden />
-        <canvas ref={canvasRef} class="map" role="img" aria-label="Map of the git history. Newest commits are on the left. The list view has the same commits as text." />
-        <div class="map-controls" role="group" aria-label="Zoom">
-          <button class="icon-btn" title="Zoom in (+)" aria-label="Zoom in" onClick={() => viewer()?.zoom(1.5)}>
-            <Icon name="plus" />
-          </button>
-          <button class="icon-btn" title="Zoom out (−)" aria-label="Zoom out" onClick={() => viewer()?.zoom(1 / 1.5)}>
-            <Icon name="minus" />
-          </button>
-          <button class="icon-btn" title="Show everything (0)" aria-label="Show everything" onClick={() => viewer()?.fitAll()}>
-            <Icon name="fit" />
-          </button>
-          <button class="icon-btn" title="Go to HEAD (H)" aria-label="Go to HEAD" onClick={goHead}>
-            <Icon name="target" />
-          </button>
+        <div key="map" class="map-host" ref={mapHost} />
+        <div key="bar" class="map-bar">
+          <div class="overview" ref={stripHost} />
+          <div class="seg" role="group" aria-label="Rows">
+            {(['branches', 'people'] as const).map((rows) => (
+              <button key={rows} class={settings.mapRows === rows ? 'on' : ''} aria-pressed={settings.mapRows === rows} title={rows === 'people' ? 'A row for each person' : 'A row for each branch'} aria-label={rows === 'people' ? 'People' : 'Branches'} onClick={() => update({ mapRows: rows })}>
+                <Icon name={rows === 'people' ? 'people' : 'branch'} size={14} />
+                <span class="seg-name">{rows === 'people' ? 'People' : 'Branches'}</span>
+              </button>
+            ))}
+          </div>
+          <div class="tool-group" role="group" aria-label="Zoom">
+            {zoomButtons}
+          </div>
         </div>
-        {isGalaxy && <div class="zoom-chip">{galaxyText}</div>}
-        {settings.view === 'map' && model && (
-          <MapLegend
-            states={model.states}
-            off={settings.mapOff}
-            onToggle={(kind) => update({ mapOff: settings.mapOff.includes(kind) ? settings.mapOff.filter((k) => k !== kind) : [...settings.mapOff, kind] })}
-          />
+        {isGalaxy && (
+          <div class="map-controls" role="group" aria-label="Zoom">
+            {zoomButtons}
+          </div>
         )}
-        <canvas ref={miniRef} class="minimap" title="Overview: click or drag to look around" />
+        {isGalaxy && <div class="zoom-chip">{galaxyText}</div>}
         <div class="stage-chips">
-          {focus >= 0 && graph && graph.chains[focus] && (
+          {focus >= 0 && branch < 0 && graph && graph.chains[focus] && (
             <div class="focus-chip">
               <span class="dot" style={{ background: colors[focus] }} />
               Showing <strong>{graph.chains[focus].name}</strong>

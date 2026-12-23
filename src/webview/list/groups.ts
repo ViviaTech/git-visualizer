@@ -20,7 +20,7 @@ export interface DateGroups {
   landed: Float64Array;
 }
 
-const UNITS: Unit[] = ['day', 'week', 'month', 'year'];
+export const UNITS: Unit[] = ['day', 'week', 'month', 'year'];
 const DAY = 86400;
 /** Fewer commits per heading than this, on average, or many headings with only one, and a longer unit reads better. */
 const WORTH = 3;
@@ -29,7 +29,8 @@ const dayNumber = (d: Date) => Math.round(Date.UTC(d.getFullYear(), d.getMonth()
 /** Days since the Monday that starts the week of this day number. Day 0 was a Thursday. */
 const sinceMonday = (day: number) => (((day + 3) % 7) + 7) % 7;
 
-function keyOf(unix: number, unit: Unit): number {
+/** The day, week, month or year a moment is in, as a number that only goes up. */
+export function keyOf(unix: number, unit: Unit): number {
   const d = new Date(unix * 1000);
   if (unit === 'year') return d.getFullYear();
   if (unit === 'month') return d.getFullYear() * 12 + d.getMonth();
@@ -53,7 +54,7 @@ export function landed(times: number[], now: number): Float64Array {
   return out;
 }
 
-const say = (d: Date, o: Intl.DateTimeFormatOptions) => d.toLocaleDateString('en-GB', o);
+export const say = (d: Date, o: Intl.DateTimeFormatOptions) => d.toLocaleDateString('en-GB', o);
 
 export function groupLabel(unix: number, unit: Unit, now: number): string {
   const d = new Date(unix * 1000);

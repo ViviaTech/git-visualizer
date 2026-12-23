@@ -4,18 +4,18 @@ import { Icon } from './icons';
 
 const KEYS: [string, string][] = [
   ['Drag', 'Move around'],
-  ['Click a branch', 'Show only that branch; click it again to stop'],
-  ['Scroll', 'Zoom in and out'],
-  ['Drag or scroll on the dates', 'Stretch or squeeze time only'],
-  ['Double-click the dates', 'Fit all of history to the width'],
+  ['Scroll', 'Zoom in and out, around the mouse'],
+  ['Scroll on the names', 'Move up and down'],
   ['Shift + scroll', 'Move left and right, like two fingers on a touchpad'],
+  ['Click a date or a number', 'Zoom in on those commits'],
+  ['Click a commit', 'Show its details; click it again to close them'],
+  ['Click a branch', 'Show only that branch, and how it compares; click it again to stop'],
   ['Ctrl + click a commit', 'Compare it with the selected commit'],
   ['Right-click', 'Actions: copy, compare, branch, tag, check out, merge'],
   ['/  or  Ctrl+F', 'Search branches and commits'],
   ['H', 'Go to HEAD (where you are)'],
   ['0', 'Show everything'],
   ['+  /  −', 'Zoom'],
-  ['[  /  ]', 'Squeeze / stretch time'],
   ['←  →  ↑  ↓', 'From the selected commit to the next; with nothing selected, move around'],
   ['V', 'Next view: list, map, galaxy'],
   ['N', 'Next commit that is new since your last visit'],
@@ -94,28 +94,28 @@ const LIST_GUIDE = (
 const MAP_GUIDE = (
   <ul class="guide">
     <li>
-      <strong>Newest is on the left.</strong> Time runs right, into the past. The dates on top tell you where you are.
+      <strong>Newest is on the right</strong>, next to the names. Each card is a day, the same as in the list. From further away it’s a week, a month or a year.
     </li>
     <li>
-      <strong>Main runs through the middle.</strong> Open work hangs below it in colour. The grey arches above it are branches that were merged.
+      <strong>Open branches run below main</strong>, each in its own row and colour. The greyer arches above main are branches that were merged. <strong>Merged</strong> and <strong>Quiet</strong> show or hide them. Quiet ones had no commits for a month.
     </li>
     <li>
-      <strong>The face at the end of a branch</strong> is whoever made its last commit. <strong>4 ahead, 31 behind</strong> means it has 4 commits that main doesn’t, and misses 31 that main has.
+      <strong>4 ahead, 31 behind</strong> means a branch has 4 commits that main doesn’t, and misses 31 that main has.
     </li>
     <li>
-      <strong>In the branch list,</strong> the small bar next to a name says the same: behind main on the left, ahead of it on the right. An open circle there is a branch that was merged.
+      <strong>Two circles with a number</strong> mean that so many other open branches change the same files. Those are the ones that can give you conflicts. Click the branch to see which files.
     </li>
     <li>
-      <strong>Active, Quiet and Merged</strong> at the bottom show or hide those branches. Quiet ones had no commits for a month.
+      <strong>A dot with a number</strong> is that many commits. Zoom in to see each one, whose it is, and what it says. A small dot is a merge.
     </li>
     <li>
-      <strong>An open circle is a merge.</strong> The flags under the dates are tags.
+      <strong>People</strong> gives everyone a row, so you can see who worked on what, and when. The colours are still the branches.
     </li>
     <li>
-      <strong>A line that fades out</strong> was too long to draw across the map. Hover it to see where it goes, click it to jump there.
+      <strong>The bars at the bottom are all of history.</strong> The frame is what the map shows: drag it, or drag its edges.
     </li>
     <li>
-      <strong>The glow is HEAD</strong>, where you are. Changes you haven’t committed are listed right under it.
+      <strong>The solid name is HEAD</strong>, where you are. A dashed ring means you have uncommitted changes.
     </li>
   </ul>
 );

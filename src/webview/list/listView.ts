@@ -12,7 +12,8 @@
 import { columnsBetween, computeListLayout, type ListLayout } from '../../core/listLayout';
 import type { AvatarRequest, GraphData, GraphRef } from '../../core/types';
 import { blend, inkOn, openPlate, quietInk, quietPlate, readTheme, withAlpha, type Theme } from '../map/theme';
-import { avatarHue, fullDate, initials, plural, relTime } from '../ui/format';
+import { drawCard, drawCommit, drawPerson, drawRing, fit, groundOf, roundRect, withAlphaAny } from '../paint';
+import { fullDate, plural, relTime } from '../ui/format';
 import { RowActions } from './actions';
 import { Backdrop } from './backdrop';
 import { changeBar, columnsFor, graphSize, shortCount, type Columns, type GraphSize } from './columns';
@@ -147,25 +148,6 @@ const inside = (b: Box, x: number, y: number) => x >= b.x && x <= b.x + b.w && y
 
 /** "fix(list): keep the dates (#12)" in its three parts. The middle one is what you read. */
 const SUBJECT = /^((?:[a-z]+)(?:\([^)]*\))?!?:\s+)?(.*?)(\s+\(#\d+\))?$/i;
-
-function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
-  ctx.beginPath();
-  if (ctx.roundRect) ctx.roundRect(x, y, w, h, r);
-  else ctx.rect(x, y, w, h);
-}
-
-function fit(ctx: CanvasRenderingContext2D, text: string, max: number): string {
-  if (max <= 8) return '';
-  if (ctx.measureText(text).width <= max) return text;
-  let lo = 0;
-  let hi = text.length;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (ctx.measureText(text.slice(0, mid) + '…').width <= max) lo = mid;
-    else hi = mid - 1;
-  }
-  return text.slice(0, lo) + '…';
-}
 
 export class ListView {
   private scroller: HTMLDivElement;
@@ -747,7 +729,7 @@ export class ListView {
       cardR,
       msgEnd: cardR - date - changes - author - 12,
       under: this.stuckHead(),
-      ground: t.plain ? t.bg : t.dark ? blend('#07060f', t.bg, 0.4) : blend('#4b3f8f', t.bg, 0.04),
+      ground: groundOf(t),
       want: new Map(),
       needStats: [],
     };
@@ -797,16 +779,7 @@ export class ListView {
     const ctx = this.ctx;
     const t = this.theme;
     const scroll = this.scroller.scrollTop;
-    const card = (top: number, bottom: number) => {
-      roundRect(ctx, f.cardX + 0.5, top + 0.5, f.cardR - f.cardX - 1, bottom - top - 1, 8);
-      if (!t.plain) {
-        ctx.fillStyle = t.dark ? withAlphaAny(t.fg, 0.045) : withAlphaAny(t.bg, 0.82);
-        ctx.fill();
-      }
-      ctx.lineWidth = 1;
-      ctx.strokeStyle = t.plain ? t.border : withAlphaAny(t.fg, t.dark ? 0.08 : 0.12);
-      ctx.stroke();
-    };
+    const card = (top: number, bottom: number) => drawCard(ctx, t, f.cardX, top, f.cardR - f.cardX, bottom - top);
     if (f.r0 < 0) card(this.tops[0] - scroll, this.tops[0] + ROW_H - scroll);
     // A card that started above the screen has no top edge.
     for (const c of f.cards) card(Math.max(-20, c.top - scroll), Math.min(this.H + 20, c.bottom - scroll));
@@ -974,61 +947,20 @@ export class ListView {
     const c = f.d.commits[row.i];
     const a = this.commitAlpha(row.i);
     const merge = c.parents.length > 1;
-    const circle = (r: number) => {
-      ctx.beginPath();
-      ctx.arc(row.x, row.y, r, 0, Math.PI * 2);
-    };
-    // Solid, so the lines behind don't show through and the initials know what they are on.
-    const col = blend(this.chainColor(c.chain), f.ground, a);
-    ctx.globalAlpha = 1;
-    if (merge) {
-      circle(5);
-      ctx.fillStyle = col;
-      ctx.fill();
-      ctx.lineWidth = 2;
-      ctx.strokeStyle = f.ground;
-      ctx.stroke();
-    } else {
-      if (row.i === f.d.head) {
-        circle(R + 4);
-        ctx.fillStyle = withAlpha(col, 0.35);
-        ctx.fill();
-      }
-      const img = this.photo({ key: s.personKey(c.author, c.email), email: c.email, hash: c.hash }, f.want);
-      if (img) {
-        ctx.save();
-        circle(R);
-        ctx.fillStyle = f.ground;
-        ctx.fill();
-        ctx.clip();
-        ctx.globalAlpha = a;
-        ctx.drawImage(img, row.x - R, row.y - R, R * 2, R * 2);
-        ctx.restore();
-        circle(R);
-        ctx.lineWidth = 2.2;
-        ctx.strokeStyle = col;
-        ctx.stroke();
-      } else {
-        circle(R);
-        ctx.fillStyle = col;
-        ctx.fill();
-        ctx.font = `700 8.5px ${this.theme.font}`;
-        ctx.fillStyle = inkOn(col);
-        ctx.globalAlpha = 0.4 + 0.6 * a;
-        ctx.textAlign = 'center';
-        ctx.fillText(initials(c.author), row.x, row.y + 0.5);
-        ctx.textAlign = 'left';
-      }
-    }
-    if (row.i === s.selected || row.i === s.compare) {
-      ctx.globalAlpha = 1;
-      circle((merge ? 5 : R) + 2.5);
-      ctx.lineWidth = 1.6;
-      ctx.strokeStyle = this.theme.fg;
-      if (row.i === s.compare) ctx.setLineDash([3, 2.5]);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
+    const photo = merge ? null : this.photo({ key: s.personKey(c.author, c.email), email: c.email, hash: c.hash }, f.want);
+    drawCommit(ctx, this.theme.font, {
+      x: row.x,
+      y: row.y,
+      r: R,
+      color: blend(this.chainColor(c.chain), f.ground, a),
+      ground: f.ground,
+      alpha: a,
+      author: c.author,
+      photo,
+      merge,
+      head: row.i === f.d.head,
+    });
+    if (row.i === s.selected || row.i === s.compare) drawRing(ctx, this.theme, row.x, row.y, merge ? R / 2 : R, row.i === s.compare);
     this.tipHits.push({ x: row.x - R, y: row.y - R, w: R * 2, h: R * 2, tip: { kind: 'commit', index: row.i } });
   }
 
@@ -1246,7 +1178,7 @@ export class ListView {
       if (after + ctx.measureText(count).width < right - facesW - 12) ctx.fillText(count, after, y);
 
       // Whoever did most is on the left, on top of the others.
-      for (let k = faces - 1; k >= 0; k--) this.drawFace(f, people[k], right - facesW + 9 + k * step, y);
+      for (let k = faces - 1; k >= 0; k--) drawPerson(ctx, t, f.ground, people[k], this.photo(people[k], f.want), right - facesW + 9 + k * step, y);
       const by = people.slice(0, 8).map((p) => `${p.name} ${p.count}`);
       if (people.length > 8) by.push(`and ${people.length - 8} more`);
       this.tipHits.push({ x: right - facesW, y: y - 9, w: facesW, h: 18, tip: { kind: 'note', title: `${count} by ${plural(people.length, 'person', 'people')}`, meta: by.join(' · ') } });
@@ -1261,32 +1193,6 @@ export class ListView {
         ctx.stroke();
       }
     }
-  }
-
-  private drawFace(f: Frame, p: Person, x: number, y: number): void {
-    const ctx = this.ctx;
-    const t = this.theme;
-    const img = this.photo(p, f.want);
-    ctx.save();
-    ctx.beginPath();
-    ctx.arc(x, y, 9.5, 0, Math.PI * 2);
-    ctx.fillStyle = blend(t.fg, f.ground, 0.08);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(x, y, 8, 0, Math.PI * 2);
-    if (img) {
-      ctx.clip();
-      ctx.drawImage(img, x - 8, y - 8, 16, 16);
-    } else {
-      const hue = avatarHue(p.email || p.name);
-      ctx.fillStyle = t.dark ? `hsl(${hue}, 32%, 32%)` : `hsl(${hue}, 50%, 86%)`;
-      ctx.fill();
-      ctx.font = `700 7.5px ${t.font}`;
-      ctx.fillStyle = t.dark ? `hsl(${hue}, 60%, 88%)` : `hsl(${hue}, 60%, 24%)`;
-      ctx.textAlign = 'center';
-      ctx.fillText(initials(p.name), x, y + 0.5);
-    }
-    ctx.restore();
   }
 
   /** Under the last card: this is all, or why there is no more. */
@@ -1328,12 +1234,9 @@ export class ListView {
     const { colors, focus } = this.state;
     const main = f.d.chains.findIndex((c) => c.isMain);
     if (!this.theme.plain && colors.length) {
-      const here = f.d.commits[f.d.head]?.chain ?? main;
-      const near = focus >= 0 ? focus : Math.max(0, main);
+      const here = f.d.commits[f.d.head]?.chain ?? Math.max(0, main);
       lights = this.backdrop.paint(ctx, W, H, {
-        near: colors[near],
-        // On main itself, a blue that sits next to its violet.
-        across: focus >= 0 ? colors[focus] : here === main || here < 0 ? '#1e90ff' : colors[here],
+        color: colors[focus >= 0 ? focus : here],
         // Not the real middle, which moves while the graph changes width.
         x: this.LW + 60,
         dark: this.theme.dark,
@@ -1355,11 +1258,4 @@ export class ListView {
     const right = this.W - (f.msgEnd - f.cardX > 380 ? f.msgEnd : f.cardR - 4);
     this.actions.show({ top: this.tops[r + this.wip], right, commit, hash: f.d.commits[commit].hash, canCompare: selected >= 0 && selected !== commit });
   }
-}
-
-/** withAlpha for any CSS colour the theme gives (rgb() or #hex). */
-function withAlphaAny(color: string, a: number): string {
-  if (color.startsWith('#') && color.length === 7) return withAlpha(color, a);
-  const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(color);
-  return m ? `rgba(${m[1]},${m[2]},${m[3]},${a})` : color;
 }

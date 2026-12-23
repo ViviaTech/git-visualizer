@@ -11,6 +11,8 @@ export type HostMessage =
   | { type: 'news'; news: News }
   | { type: 'details'; details: CommitDetails }
   | { type: 'compare'; result: CompareResult }
+  /** The files each range of commits changed, per "from..to". */
+  | { type: 'touched'; files: Record<string, string[]> }
   /** Reading a commit (`key` is its hash) or a comparison ("from..to") didn't work. */
   | { type: 'failed'; key: string; message: string }
   | { type: 'pulls'; pulls: PullsInfo }
@@ -43,6 +45,8 @@ export type WebviewMessage =
   | { type: 'details'; hash: string; firstParent?: string }
   /** `from` is the older commit. */
   | { type: 'compare'; from: string; to: string }
+  /** Which files did these branches change? `from` is where each left main. */
+  | { type: 'touched'; ranges: { from: string; to: string }[] }
   | { type: 'copy'; text: string; label: string }
   | { type: 'openDiff'; hash: string; firstParent?: string; path: string; oldPath?: string }
   | { type: 'openChanges' }

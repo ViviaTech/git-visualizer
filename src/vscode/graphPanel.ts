@@ -21,6 +21,7 @@ import {
   readSnapshot,
   readStats,
   readTips,
+  readTouched,
   refKey,
 } from '../git/repoReader';
 import { runAction } from './actions';
@@ -309,6 +310,13 @@ export class GraphPanel {
         } catch (err) {
           this.post({ type: 'failed', key: `${m.from}..${m.to}`, message: messageOf(err) });
           console.error('[git-graph-map] compare failed', err);
+        }
+        break;
+      case 'touched':
+        try {
+          this.post({ type: 'touched', files: await readTouched(this.api.git.path, this.cwd, m.ranges) });
+        } catch (err) {
+          console.error('[git-graph-map] changed files failed', err);
         }
         break;
       case 'openUrl':

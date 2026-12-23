@@ -1,8 +1,7 @@
 /**
- * The light behind the list. Every open branch glows in its own colour, and two
- * large lights fill the rest: main's at the top, next to the graph, and that of
- * the branch you are on across from it. Only two, because ten branch colours
- * mixed over a whole screen turn brown.
+ * The light behind the list and the map: along the open branches, and two large
+ * lights across from each other. All of it has the colour of the frame around it,
+ * which is the branch you look at, or else the one you are on.
  *
  * The glow is drawn on a tiny canvas, blurred there and stretched, which costs
  * next to nothing.
@@ -19,9 +18,8 @@ const BLUR = 3;
 const LINE = 24;
 
 export interface Lights {
-  /** "#rrggbb" of the light at the top of the graph, and of the one across from it. */
-  near: string;
-  across: string;
+  /** "#rrggbb", the same as the frame. */
+  color: string;
   /** Where the graph is, from the left. */
   x: number;
   dark: boolean;
@@ -46,6 +44,13 @@ export class Backdrop {
     s.clearRect(0, 0, w, h);
     s.setTransform(1 / SCALE, 0, 0, 1 / SCALE, MARGIN, MARGIN);
     lights.lines(s, LINE);
+    // The lines come in their own colours. Only where they are matters here.
+    s.setTransform(1, 0, 0, 1, 0, 0);
+    s.globalAlpha = 1;
+    s.globalCompositeOperation = 'source-in';
+    s.fillStyle = lights.color;
+    s.fillRect(0, 0, w, h);
+    s.globalCompositeOperation = 'source-over';
     this.soft.clearRect(0, 0, w, h);
     this.soft.filter = `blur(${BLUR}px)`;
     this.soft.drawImage(s.canvas, 0, 0);
@@ -61,7 +66,7 @@ export class Backdrop {
     ctx.restore();
     const far = Math.max(width, height);
     // CSS, so it is behind the scrollbar too.
-    return [lamp(lights.x, -height * 0.1, far * 0.85, lights.near, dark ? 0.34 : 0.2), lamp(width * 1.02, height * 1.05, far * 0.8, lights.across, dark ? 0.24 : 0.16)].join(', ');
+    return [lamp(lights.x, -height * 0.1, far * 0.85, lights.color, dark ? 0.34 : 0.2), lamp(width * 1.02, height * 1.05, far * 0.8, lights.color, dark ? 0.24 : 0.16)].join(', ');
   }
 }
 
