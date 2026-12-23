@@ -1,7 +1,7 @@
 /** Messages between the extension host and the webview. */
 import type { Preferences, RepoSettings } from './settings';
 import type { News } from './visits';
-import type { AvatarRequest, CommitArea, CommitDetails, CompareResult, GitAction, PullCommits, PullsInfo, RepoPayload } from './types';
+import type { AvatarRequest, Check, CommitArea, CommitDetails, CompareResult, GitAction, PullCommits, PullsInfo, RepoPayload } from './types';
 
 export type HostMessage =
   | { type: 'loading' }
@@ -32,6 +32,16 @@ export type HostMessage =
   | { type: 'sizes'; sizes: Record<string, number> }
   /** Per pull request number. */
   | { type: 'pullCommits'; pulls: Record<number, PullCommits> }
+  /** What the tests on GitHub said, per commit hash. Null when there are none. */
+  | { type: 'checks'; checks: Record<string, Check | null> }
+  /** Every commit that changed this file, also under older names. Null when it couldn't be read. */
+  | { type: 'fileHistory'; path: string; hashes: string[] | null }
+  /** The files git knows about, for the search. */
+  | { type: 'files'; paths: string[] }
+  /** Someone asked for the history of this file outside the tab. */
+  | { type: 'showFile'; path: string }
+  /** Pushing or pulling ended, whether it worked or not. */
+  | { type: 'synced' }
   /** You signed in to GitHub, so what it refused before may work now. */
   | { type: 'signedIn' }
   | { type: 'error'; message: string }
@@ -42,7 +52,7 @@ export type WebviewMessage =
   | { type: 'refresh' }
   /** You have seen what's new. */
   | { type: 'markSeen' }
-  | { type: 'details'; hash: string; firstParent?: string }
+  | { type: 'details'; hash: string; firstParent?: string; stash?: boolean }
   /** `from` is the older commit. */
   | { type: 'compare'; from: string; to: string }
   /** Which files did these branches change? `from` is where each left main. */
@@ -55,6 +65,12 @@ export type WebviewMessage =
   /** Get the branch of a pull request from GitHub. */
   | { type: 'fetch'; branch: string }
   | { type: 'action'; action: GitAction }
+  /** `push` also publishes a branch that isn't on the remote yet. */
+  | { type: 'sync'; way: 'push' | 'pull' }
+  | { type: 'checks'; hashes: string[] }
+  /** `from`: a commit that has the file, when HEAD may not. */
+  | { type: 'fileHistory'; path: string; from?: string }
+  | { type: 'files' }
   | { type: 'stats'; hashes: string[] }
   | { type: 'avatars'; people: AvatarRequest[] }
   | { type: 'savePrefs'; prefs: Preferences }

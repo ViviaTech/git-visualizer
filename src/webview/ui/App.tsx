@@ -3,9 +3,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { computeLayout } from '../../core/layout';
 import { findOverlaps, openRanges, rangeKey, rangeOf } from '../../core/overlap';
 import type { HostMessage } from '../../core/protocol';
-import { DEFAULT_PREFS, type Settings } from '../../core/settings';
+import { DEFAULT_PREFS, colorKey, type Look, type Settings } from '../../core/settings';
 import type { News } from '../../core/visits';
-import type { CommitDetails, CompareResult, GraphData, PullsInfo, RefTarget, RepoPayload } from '../../core/types';
+import type { Check, CommitDetails, CompareResult, GitAction, GraphData, PullsInfo, RefTarget, RepoPayload, Stash } from '../../core/types';
 import { GalaxyController } from '../galaxy/controller';
 import type { Pose } from '../galaxy/flight';
 import type { Replay } from '../galaxy/replay';
@@ -13,11 +13,14 @@ import { ListView } from '../list/listView';
 import { MapController, type ContextTarget, type Hover } from '../map/controller';
 import { buildModel } from '../map/model';
 import type { Kind } from '../map/names';
-import { readTheme } from '../map/theme';
+import { changeColors, readTheme } from '../map/theme';
+import { AppearancePopover } from './Appearance';
 import { Branch } from './Branch';
+import { ColourMenu } from './ColourMenu';
 import { Compare } from './Compare';
 import { Details } from './Details';
-import { plural } from './format';
+import { FileChip, useFileCommits, type FileFilter } from './FileChip';
+import { plural, stashName } from './format';
 import { Help } from './Help';
 import { Icon } from './icons';
 import { Legend } from './Legend';
@@ -28,6 +31,8 @@ import { PullsPopover, matchPulls, pullTip } from './Pulls';
 import { ReplayBar } from './ReplayBar';
 import { Search } from './Search';
 import { Sidebar } from './Sidebar';
+import { StashPanel } from './StashPanel';
+import { SyncButtons } from './SyncButtons';
 import { Tooltip } from './Tooltip';
 import { usePullStars } from './usePullStars';
 import { loadSettings, openRepoSettings, post, saveSettings } from './vscode';
@@ -38,7 +43,9 @@ const VIEWS: Settings['view'][] = ['list', 'map', 'galaxy'];
 const kindOf = (state: string): Kind | null => (state === 'quiet' ? 'quiet' : state === 'merged' || state === 'loose' ? 'merged' : null);
 /** Below this width the toolbar, branch list and details take less room. The stylesheet has the same number. */
 const NARROW = '(max-width: 760px)';
-type MenuState = { target: ContextTarget; x: number; y: number } | null;
+type MenuState = { target: ContextTarget | { kind: 'stash'; hash: string }; x: number; y: number } | null;
+/** How often to look again at tests that are still running. */
+const CHECKS_MS = 60_000;
 
 /** Older commit first: lower generation, then earlier time. */
 const ordered = (d: GraphData, a: number, b: number): [number, number] => {
@@ -60,7 +67,7 @@ export function App() {
   const [help, setHelp] = useState(false);
   const [toast, setToast] = useState('');
   const [searchFocus, setSearchFocus] = useState(0);
-  const [dark, setDark] = useState(() => readTheme().dark);
+  const [{ dark, plain }, setTheme] = useState(readTheme);
   const [compare, setCompare] = useState(-1);
   const [compares, setCompares] = useState<Map<string, CompareResult>>(new Map());
   /** Why details or a comparison couldn't be read, by commit hash or "from..to". */
@@ -70,7 +77,7 @@ export function App() {
   /** Everything that isn't new is faded. */
   const [onlyNew, setOnlyNew] = useState(false);
   const [menu, setMenu] = useState<MenuState>(null);
-  const [popover, setPopover] = useState<'people' | 'pulls' | null>(null);
+  const [popover, setPopover] = useState<'people' | 'pulls' | 'look' | null>(null);
   const [fetching, setFetching] = useState<string | null>(null);
   /** The last branch that arrived, and why it may not show. */
   const [arrived, setArrived] = useState<{ branch: string; remotesOff: boolean } | null>(null);
@@ -82,6 +89,18 @@ export function App() {
   const [more, setMore] = useState<{ x: number; y: number } | null>(null);
   /** The width of the branch list while you drag its edge. */
   const [dragWidth, setDragWidth] = useState<number | null>(null);
+  /** The colour around everything while you drag its slider. */
+  const [dragGlow, setDragGlow] = useState<number | null>(null);
+  /** The stash in the panel on the right, by its hash. */
+  const [stash, setStash] = useState<string | null>(null);
+  /** The file whose history shows, and the commits that changed it. */
+  const [file, setFile] = useState<FileFilter | null>(null);
+  const [fileHashes, setFileHashes] = useState<{ path: string; hashes: Set<string> } | null>(null);
+  const [files, setFiles] = useState<string[] | null>(null);
+  const [syncing, setSyncing] = useState<'push' | 'pull' | null>(null);
+  /** The branch that gets another colour, and where to choose it. */
+  const [colouring, setColouring] = useState<{ branch: string; x: number; y: number } | null>(null);
+  const [checks, setChecks] = useState<Map<string, Check | null>>(new Map());
   const sidebar = narrow ? drawer : settings.sidebar;
   const toggleSidebar = () => (narrow ? setDrawer(!drawer) : update({ sidebar: !settings.sidebar }));
 
@@ -98,7 +117,7 @@ export function App() {
 
   // Follow VS Code theme changes (it toggles classes on <body>).
   useEffect(() => {
-    const mo = new MutationObserver(() => setDark(readTheme().dark));
+    const mo = new MutationObserver(() => setTheme(readTheme()));
     mo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
     return () => mo.disconnect();
   }, []);
@@ -118,11 +137,15 @@ export function App() {
       return next;
     });
 
+  const { palette, faces, dimMerged, rows, mapSpace, authors, changes, colors: picked } = settings;
+  const level = dragGlow ?? settings.glow;
+  const look = useMemo<Look>(() => ({ glow: level, palette, faces, dimMerged, rows, mapSpace, authors, changes }), [level, palette, faces, dimMerged, rows, mapSpace, authors, changes]);
+
   // --- Layout is computed here, so every view can share it ---
   // The payload also changes with the number of uncommitted files; the history doesn't.
   const snapshot = payload?.snapshot ?? null;
   const graph = useMemo(() => (payload ? computeLayout(payload.snapshot, payload.repoName) : null), [snapshot]);
-  const model = useMemo(() => (graph ? buildModel(graph, dark) : null), [graph, dark]);
+  const model = useMemo(() => (graph ? buildModel(graph, dark, palette, picked) : null), [graph, dark, palette, picked]);
   const hidden = useMemo(() => {
     const set = new Set<number>();
     if (graph) graph.chains.forEach((c, i) => settings.hidden.includes(c.name) && !c.isHead && set.add(i));
@@ -142,20 +165,36 @@ export function App() {
   const authorPerson = author ? personList.find((p) => p.key === author) : undefined;
   const fresh = useFresh(graph, news, hidden);
   const highlight = onlyNew ? fresh : null;
+  const changed = useFileCommits(graph, file && fileHashes?.path === file.path ? fileHashes.hashes : null, hidden);
   const masks = useMemo(() => {
-    if (!graph || (!author && !highlight)) return { authorMask: null, chainMask: null };
+    if (!graph || (!author && !highlight && !changed)) return { authorMask: null, chainMask: null };
     const authorMask = new Uint8Array(graph.commits.length);
     const chainMask = new Uint8Array(graph.chains.length);
     graph.commits.forEach((c, i) => {
-      if ((!author || personKey(c.author, c.email) === author) && (!highlight || highlight.mask[i])) {
+      if ((!author || personKey(c.author, c.email) === author) && (!highlight || highlight.mask[i]) && (!changed || changed.mask[i])) {
         authorMask[i] = 1;
         chainMask[c.chain] = 1;
       }
     });
     return { authorMask, chainMask };
-  }, [graph, author, highlight]);
+  }, [graph, author, highlight, changed]);
   const matched = useMemo(() => (graph ? matchPulls(graph, pulls) : new Map()), [graph, pulls]);
   const pullNumbers = useMemo(() => new Map([...matched].map(([chain, pr]) => [chain, pr.number])), [matched]);
+
+  // --- Stashes ----------------------------------------------------------------------------
+  const stashes = snapshot?.stashes ?? [];
+  /** By the commit they were made on, when that is loaded. */
+  const stashesAt = useMemo(() => {
+    const at = new Map<number, Stash[]>();
+    if (!graph || !stashes.length) return at;
+    const index = new Map(graph.commits.map((c, i) => [c.hash, i]));
+    for (const s of stashes) {
+      const i = index.get(s.base);
+      if (i !== undefined) at.set(i, [...(at.get(i) ?? []), s]);
+    }
+    return at;
+  }, [graph]);
+  const baseOf = (s: Stash) => [...stashesAt].find(([, list]) => list.includes(s))?.[0] ?? -1;
 
   // Keep focus, selection and comparison pointing at the same things across reloads.
   const prev = useRef<{ focus?: string; selected?: string; compare?: string }>({});
@@ -211,6 +250,16 @@ export function App() {
     post({ type: 'touched', ranges: missing.map(({ from, to }) => ({ from, to })) });
   }, [ranges]);
   const overlaps = useMemo(() => (graph ? findOverlaps(graph, ranges, touched) : new Map()), [graph, ranges, touched]);
+
+  // The panel on the right shows one thing: the last one you chose.
+  useEffect(() => {
+    if (selected >= 0 || focus >= 0) setStash(null);
+  }, [selected, focus]);
+  const openStash = selected < 0 && branch < 0 ? stashes.find((s) => s.hash === stash) : undefined;
+  const askStash = () => {
+    if (openStash && !details.has(openStash.hash)) ask(openStash.hash, { type: 'details', hash: openStash.hash, stash: true });
+  };
+  useEffect(askStash, [openStash?.hash]);
 
   /** The selection right now, also before the page has caught up: keys can come faster than that. */
   const selectedNow = useRef(selected);
@@ -277,12 +326,15 @@ export function App() {
   });
   const flatState = () => ({
     ...mapState(),
+    look,
     hidden: mapHidden,
     byPeople: settings.mapRows === 'people',
     people: personList,
     author,
     off: settings.mapOff,
     overlaps,
+    checks,
+    stashes: stashesAt,
   });
   /** Where to go once a kind of branch that was off is back on the map. */
   const flyNext = useRef<(() => void) | null>(null);
@@ -290,7 +342,7 @@ export function App() {
     ctrl.current?.setState(flatState());
     flyNext.current?.();
     flyNext.current = null;
-  }, [focus, selected, compare, mapHidden, settings.dimMerged, settings.mapRows, payload?.uncommitted, masks, pullNumbers, fresh, overlaps]);
+  }, [focus, selected, compare, mapHidden, look, settings.mapRows, payload?.uncommitted, masks, pullNumbers, fresh, overlaps, checks, stashesAt]);
   useEffect(() => ctrl.current?.setPhotos(avatars), [avatars]);
 
   // --- List view ---------------------------------------------------------------------
@@ -313,8 +365,11 @@ export function App() {
     chainMask: masks.chainMask,
     pulls: pullNumbers,
     fresh: fresh?.mask ?? null,
+    look,
     stats,
     avatars,
+    checks,
+    stashes: stashesAt,
     personKey,
   });
   useEffect(() => {
@@ -336,6 +391,8 @@ export function App() {
           if (hashes.length) post({ type: 'stats', hashes });
           if (people.length) post({ type: 'avatars', people });
         },
+        onSee: (hashes) => askChecks(hashes),
+        onStash: (i) => showStash.current(stashesRef.current.get(i)?.[0].hash ?? null),
       },
       listState(),
     );
@@ -349,7 +406,7 @@ export function App() {
   }, [isList]);
   useEffect(() => {
     list.current?.set(listState());
-  }, [graph, model, hidden, focus, selected, compare, settings.dimMerged, payload?.uncommitted, masks, pullNumbers, fresh, stats, avatars]);
+  }, [graph, model, hidden, focus, selected, compare, look, payload?.uncommitted, masks, pullNumbers, fresh, stats, avatars, checks, stashesAt]);
 
   // --- Galaxy view -------------------------------------------------------------------
   const galaxyHost = useRef<HTMLDivElement>(null);
@@ -364,7 +421,7 @@ export function App() {
   const galaxyPose = useRef<Pose | null>(null);
   const galaxySnapshot = useRef<typeof snapshot>(null);
   const canFly = useRef(true);
-  canFly.current = !menu && !popover && !more && !help;
+  canFly.current = !menu && !popover && !more && !help && !colouring;
   useEffect(() => {
     if (!isGalaxy || !galaxyHost.current) return;
     let g: GalaxyController;
@@ -410,14 +467,14 @@ export function App() {
     const pose = stay ? (galaxyPose.current ?? 'stay') : null;
     galaxyPose.current = null;
     galaxySnapshot.current = snapshot;
-    g.setGraph(graph, pose, !!pullStars.numbers);
+    g.setGraph(graph, pose, !!pullStars.numbers, palette, picked);
     g.setState(mapState());
-  }, [graph, isGalaxy]);
+  }, [graph, isGalaxy, palette, picked]);
   // Runs after the galaxy has its graph, also when only the look changed.
   useEffect(() => {
     if (pullStars.look) galaxy.current?.setPulls(pullStars.look);
-  }, [pullStars.look, isGalaxy]);
-  useEffect(() => galaxy.current?.setPullCommits(pullStars.moons), [pullStars.moons, isGalaxy]);
+  }, [pullStars.look, isGalaxy, palette, picked]);
+  useEffect(() => galaxy.current?.setPullCommits(pullStars.moons), [pullStars.moons, isGalaxy, palette, picked]);
   const legendRef = useRef<HTMLDivElement>(null);
   const hasLegend = isGalaxy && !galaxyError && !!pullStars.numbers;
   useEffect(() => {
@@ -445,6 +502,38 @@ export function App() {
   };
   useEffect(askDetails, [graph, selected]);
 
+  // --- What the tests on GitHub said ----------------------------------------------------------
+  const askedChecks = useRef(new Set<string>());
+  const askChecks = (hashes: string[]) => {
+    const todo = hashes.filter((h) => !askedChecks.current.has(h));
+    todo.forEach((h) => askedChecks.current.add(h));
+    if (todo.length) post({ type: 'checks', hashes: todo });
+  };
+  useEffect(() => {
+    if (!graph || !model) return;
+    const tips = [...matched.keys()];
+    if (isMap) model.states.forEach((s, i) => s !== 'merged' && s !== 'loose' && tips.push(i));
+    const at = [graph.head, selected, ...tips.map((i) => graph.chains[i].tip)];
+    askChecks([...new Set(at)].filter((i) => graph.commits[i]).map((i) => graph.commits[i].hash));
+  }, [graph, model, matched, selected, isMap]);
+  useEffect(() => {
+    const running = [...checks].filter(([, c]) => c === 'running').map(([h]) => h);
+    if (!running.length) return;
+    const t = setTimeout(() => post({ type: 'checks', hashes: running }), CHECKS_MS);
+    return () => clearTimeout(t);
+  }, [checks]);
+
+  // --- The history of one file ------------------------------------------------------------------
+  /** Go to its newest commit once git found it, when you aren't on one already. */
+  const jump = useRef(false);
+  const follow = (path: string, from?: string) => {
+    jump.current = !from;
+    setFile({ path, from });
+  };
+  useEffect(() => {
+    if (file) post({ type: 'fileHistory', path: file.path, from: file.from });
+  }, [file, snapshot]);
+
   // --- Messages from the extension ------------------------------------------------------
   useEffect(() => {
     const onMsg = (e: MessageEvent<HostMessage>) => {
@@ -455,6 +544,10 @@ export function App() {
         setKeepView(m.keepView);
         setPayload(m.payload);
         setStatus({ kind: 'ready' });
+        // Asked for again when they are needed.
+        setFiles(null);
+        askedChecks.current.clear();
+        list.current?.seeAgain();
       } else if (m.type === 'uncommitted') setPayload((p) => (p ? { ...p, uncommitted: m.count } : p));
       else if (m.type === 'news') {
         setNews(m.news);
@@ -466,6 +559,9 @@ export function App() {
       else if (m.type === 'repoSettings') {
         setNews(null);
         setOnlyNew(false);
+        setFile(null);
+        setStash(null);
+        setChecks(new Map());
         setSettings((s) => ({ ...s, ...openRepoSettings(m.root, m.settings) }));
       }
       else if (m.type === 'photosChanged') {
@@ -478,6 +574,17 @@ export function App() {
         if (m.ok) setArrived({ branch: m.branch, remotesOff: !!m.remotesOff });
       }
       else if (m.type === 'stats') setStats((d) => new Map([...d, ...Object.entries(m.stats)]));
+      else if (m.type === 'checks') setChecks((d) => new Map([...d, ...Object.entries(m.checks)]));
+      else if (m.type === 'files') setFiles(m.paths);
+      else if (m.type === 'showFile') follow(m.path);
+      else if (m.type === 'synced') setSyncing(null);
+      else if (m.type === 'fileHistory') {
+        if (m.hashes) setFileHashes({ path: m.path, hashes: new Set(m.hashes) });
+        else {
+          setFile((now) => (now?.path === m.path ? null : now));
+          setToast(`Couldn’t read the history of ${m.path}`);
+        }
+      }
       else if (m.type === 'avatars') setAvatars((d) => new Map([...d, ...Object.entries(m.urls)]));
       else if (m.type === 'error') setStatus({ kind: 'error', message: m.message });
       else if (m.type === 'toast') setToast(m.text);
@@ -534,17 +641,40 @@ export function App() {
     goToCommit(tip);
   }, [arrived]);
 
+  useEffect(() => {
+    if (!jump.current || !changed?.list.length) return;
+    jump.current = false;
+    setFocus(-1);
+    goToCommit(changed.list[0]);
+  }, [changed]);
+
+  const stashesRef = useRef(stashesAt);
+  stashesRef.current = stashesAt;
+  const showStash = useRef((_: string | null) => {});
+  showStash.current = (hash) => {
+    setDrawer(false);
+    select(-1);
+    setFocus(-1);
+    setStash(hash);
+    const s = stashes.find((x) => x.hash === hash);
+    const base = s ? baseOf(s) : -1;
+    if (base < 0) return;
+    if (isList) list.current?.scrollToCommit(base);
+    else flyTo(graph!.commits[base].chain, () => viewer()?.flyToCommit(base));
+  };
+
   /** Arrow keys: one row in the list, or one commit along the branch in the galaxy. */
   const step = (delta: number) => {
     const next = (isGalaxy ? galaxy.current?.neighbour(selectedNow.current, -delta) : list.current?.neighbour(selectedNow.current, delta)) ?? -1;
     if (next >= 0) goToCommit(next);
   };
-  /** The next new commit further down, starting over at the end. */
+  /** The next commit further down that is new, or that changed the file you follow. Starts over at the end. */
   const nextNew = () => {
-    if (!fresh) return;
-    const next = selected >= 0 ? fresh.list.find((i) => i < selected) : undefined;
+    const among = file ? changed?.list : fresh?.list;
+    if (!among?.length) return;
+    const next = selected >= 0 ? among.find((i) => i < selected) : undefined;
     setFocus(-1);
-    goToCommit(next ?? fresh.list[0]);
+    goToCommit(next ?? among[0]);
   };
   const goHead = () => {
     if (graph && graph.head >= 0) {
@@ -557,6 +687,19 @@ export function App() {
     names.forEach((n) => (hide ? set.add(n) : set.delete(n)));
     update({ hidden: [...set] });
   };
+
+  /** Commits that the branch you are on has already. */
+  const onHead = useMemo(() => {
+    const has = new Uint8Array(graph?.commits.length ?? 0);
+    const todo = graph && graph.head >= 0 ? [graph.head] : [];
+    while (todo.length) {
+      const i = todo.pop()!;
+      if (has[i]) continue;
+      has[i] = 1;
+      todo.push(...graph!.commits[i].parents);
+    }
+    return has;
+  }, [graph]);
 
   // --- Right-click menus ---------------------------------------------------------------
   const commitTarget = (i: number): RefTarget => ({ kind: 'commit', name: graph!.commits[i].hash, hash: graph!.commits[i].hash });
@@ -593,7 +736,16 @@ export function App() {
       { label: 'Create branch here…', icon: 'branch', run: () => post({ type: 'action', action: { kind: 'createBranch', hash: c.hash } }) },
       { label: 'Create tag here…', icon: 'tag', run: () => post({ type: 'action', action: { kind: 'createTag', hash: c.hash } }) },
     );
+    if (g.head >= 0) {
+      items.push(
+        onHead[i]
+          ? { label: 'Undo this commit…', icon: 'undo', hint: 'revert', run: () => post({ type: 'action', action: { kind: 'revert', hash: c.hash } }) }
+          : { label: `Copy onto ${g.headBranch ?? 'HEAD'}…`, icon: 'pick', hint: 'cherry-pick', run: () => post({ type: 'action', action: { kind: 'cherryPick', hash: c.hash } }) },
+      );
+    }
     if (g.head !== i) items.push({ label: 'Check out this commit…', icon: 'checkout', run: () => post({ type: 'action', action: { kind: 'checkout', target: commitTarget(i) } }) });
+    const aside = stashesAt.get(i) ?? [];
+    if (aside.length) items.push('sep', ...aside.map((s): MenuItem => ({ label: `Show stash: ${stashName(s)}`, icon: 'stash', run: () => showStash.current(s.hash) })));
     return items;
   };
 
@@ -606,6 +758,7 @@ export function App() {
       { label: focus === i ? 'Show all branches' : 'Focus this branch', icon: 'target', run: () => (focus === i ? setFocus(-1) : focusChain(i)) },
       { label: 'Copy name', icon: 'copy', run: () => post({ type: 'copy', text: ch.name, label: 'branch name' }) },
     ];
+    if (ch.nameSource !== 'none') items.push({ label: 'Change colour…', icon: 'colour', run: () => setColouring({ branch: ch.name, x: menu?.x ?? 0, y: menu?.y ?? 0 }) });
     if (!ch.isHead) items.push({ label: 'Hide from the map', icon: 'eyeOff', run: () => toggleHidden([ch.name], true) });
     if (pr) items.push({ label: `Open pull request #${pr.number}`, icon: 'pr', run: () => post({ type: 'openUrl', url: pr.url }) });
     if (t) {
@@ -628,6 +781,18 @@ export function App() {
     return items;
   };
 
+  const stashMenu = (hash: string): MenuItem[] => {
+    const run = (kind: Extract<GitAction['kind'], `stash${string}`>) => () => post({ type: 'action', action: { kind, hash } });
+    return [
+      { label: 'Show what is in it', icon: 'stash', run: () => showStash.current(hash) },
+      'sep',
+      { label: 'Apply', icon: 'check', run: run('stashApply') },
+      { label: 'Apply and delete', icon: 'check', run: run('stashPop') },
+      'sep',
+      { label: 'Delete…', icon: 'trash', danger: true, run: run('stashDrop') },
+    ];
+  };
+
   const rowsItem = (): MenuItem =>
     settings.mapRows === 'people'
       ? { label: 'A row for each branch', icon: 'branch', run: () => update({ mapRows: 'branches' }) }
@@ -641,7 +806,7 @@ export function App() {
 
   /** What the toolbar has no room for in a narrow tab. */
   const moreMenu = (): MenuItem[] => [
-    { label: settings.dimMerged ? 'Show merged branches in full colour' : 'Fade merged branches', icon: 'fade', run: () => update({ dimMerged: !settings.dimMerged }) },
+    { label: 'Appearance', icon: 'sliders', hint: ',', run: () => setPopover('look') },
     { label: 'Refresh', icon: 'refresh', run: () => post({ type: 'refresh' }) },
     'sep',
     { label: `How to read the ${settings.view}`, icon: 'help', hint: '?', run: () => setHelp(true) },
@@ -651,7 +816,7 @@ export function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // Open menus and popovers handle their own keys.
-      if (menu || popover || more) return;
+      if (menu || popover || more || colouring) return;
       const typing = (e.target as HTMLElement).tagName === 'INPUT';
       if ((e.key === '/' && !typing) || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f')) {
         e.preventDefault();
@@ -687,6 +852,7 @@ export function App() {
         '?': () => setHelp(true),
         a: () => setPopover('people'),
         A: () => setPopover('people'),
+        ',': () => setPopover('look'),
         ...(isGalaxy && { p: () => replay?.toggle(), P: () => replay?.toggle() }),
         ArrowLeft: () => (isGalaxy ? step(1) : isList ? undefined : arrow('older', 90, 0)),
         ArrowRight: () => (isGalaxy ? step(-1) : isList ? undefined : arrow('newer', -90, 0)),
@@ -703,8 +869,10 @@ export function App() {
           else if (drawer) setDrawer(false);
           else if (comparing) setCompare(-1);
           else if (selected >= 0) setSelected(-1);
+          else if (openStash) setStash(null);
           else if (focus >= 0) setFocus(-1);
           else if (isGalaxy && replay?.active) replay.stop();
+          else if (file) setFile(null);
           else if (highlight) setOnlyNew(false);
           else if (isGalaxy && pullStars.group !== null) pullStars.setGroup(null);
           else update({ author: null });
@@ -742,6 +910,7 @@ export function App() {
           onRetry={askCompare}
           onClose={() => setCompare(-1)}
           onGoTo={(i) => (isList ? list.current?.scrollToCommit(i) : viewer()?.flyToCommit(i))}
+          onHistory={follow}
         />
       )}
       {!comparing && selected >= 0 && graph && graph.commits[selected] && (
@@ -762,6 +931,11 @@ export function App() {
           onClose={() => setSelected(-1)}
           onGoTo={goToCommit}
           onFocus={(i) => focusChain(i)}
+          check={checks.get(graph.commits[selected].hash)}
+          repo={pulls?.repo}
+          stashes={stashesAt.get(selected)}
+          onStash={(hash) => showStash.current(hash)}
+          onHistory={follow}
         />
       )}
       {branch >= 0 && model && (
@@ -780,9 +954,44 @@ export function App() {
           onClose={() => setFocus(-1)}
           onGoTo={goToCommit}
           onFocus={(i) => focusChain(i)}
+          check={checks.get(model.data.commits[model.data.chains[branch].tip].hash)}
+          repo={pulls?.repo}
+          onHistory={follow}
         />
       )}
     </>
+  );
+
+  /** Next to the history in every view: a stash has no star for a window to float at. */
+  const stashPanel = openStash && graph && (
+    <StashPanel
+      data={graph}
+      stash={openStash}
+      base={baseOf(openStash)}
+      color={colors[graph.commits[baseOf(openStash)]?.chain]}
+      details={details.get(openStash.hash)}
+      error={failures.get(openStash.hash)}
+      onRetry={askStash}
+      onClose={() => setStash(null)}
+      onGoTo={goToCommit}
+      onHistory={follow}
+    />
+  );
+  const changeInk = changeColors(palette, dark);
+
+  /** Hangs under its button. In a narrow tab that is in the "more" menu, and this under the toolbar. */
+  const appearance = popover === 'look' && (
+    <AppearancePopover
+      look={look}
+      dark={dark}
+      plain={plain}
+      onChange={(patch) => {
+        setDragGlow(null);
+        update(patch);
+      }}
+      onGlow={setDragGlow}
+      onClose={() => setPopover(null)}
+    />
   );
 
   /** To zoom on the map and in the galaxy. */
@@ -805,8 +1014,8 @@ export function App() {
 
   return (
     <div
-      class={`app ${sidebar && !narrow ? 'with-side' : ''} ${(selected >= 0 && graph && !isGalaxy) || branch >= 0 ? 'with-details' : ''}`}
-      style={{ '--glow': glow ?? 'transparent', '--side-w': `${sideWidth}px` }}
+      class={`app ${sidebar && !narrow ? 'with-side' : ''} ${(selected >= 0 && graph && !isGalaxy) || branch >= 0 || stashPanel ? 'with-details' : ''}`}
+      style={{ '--glow': glow ?? 'transparent', '--glow-level': level / 100, '--side-w': `${sideWidth}px`, ...(palette === 'clear' && { '--add': changeInk.add, '--del': changeInk.del }) }}
     >
       <header class="toolbar">
         <button
@@ -829,6 +1038,17 @@ export function App() {
               <span class="head-name">{graph!.headBranch ?? 'detached HEAD'}</span>
             </button>
           )}
+          {snapshot?.sync && graph?.headBranch && (
+            <SyncButtons
+              sync={snapshot.sync}
+              branch={graph.headBranch}
+              busy={syncing}
+              onSync={(way) => {
+                setSyncing(way);
+                post({ type: 'sync', way });
+              }}
+            />
+          )}
           {graph && (
             <span class="stats" title={graph.truncated ? 'Only the newest commits are loaded. Raise "gitGraphMap.maxCommits" to load more.' : ''}>
               {plural(graph.commits.length, 'commit')}, {plural(openCount, 'open branch', 'open branches')}
@@ -836,7 +1056,7 @@ export function App() {
             </span>
           )}
         </div>
-        <Search data={graph} colors={colors} focusKey={searchFocus} onPickChain={(i) => { setSelected(-1); focusChain(i); }} onPickCommit={(i) => { setFocus(-1); goToCommit(i); }} />
+        <Search data={graph} colors={colors} focusKey={searchFocus} onPickChain={(i) => { setSelected(-1); focusChain(i); }} onPickCommit={(i) => { setFocus(-1); goToCommit(i); }} files={files} onNeedFiles={() => files || post({ type: 'files' })} onPickFile={(path) => follow(path)} />
         <div class="seg" role="group" aria-label="View">
           <button class={isList ? 'on' : ''} aria-pressed={isList} aria-label="List" title="One commit per row (V)" onClick={() => update({ view: 'list' })}>
             <Icon name="list" size={14} />
@@ -885,6 +1105,7 @@ export function App() {
                   pulls={pulls}
                   matched={matched}
                   colors={colors}
+                  checks={checks}
                   fetching={{
                     branch: fetching,
                     absent,
@@ -922,16 +1143,19 @@ export function App() {
             <Icon name="more" />
           </button>
         ) : (
-          <div class="tool-group" role="group" aria-label="Map options">
-            <button
-              class={`icon-btn ${settings.dimMerged ? 'on' : ''}`}
-              title={settings.dimMerged ? 'Merged branches are faded (click to show them in full colour)' : 'Fade merged branches'}
-              aria-pressed={settings.dimMerged}
-              aria-label="Fade merged branches"
-              onClick={() => update({ dimMerged: !settings.dimMerged })}
-            >
-              <Icon name="fade" />
-            </button>
+          <div class="tool-group" role="group" aria-label="More">
+            <div class="pop-anchor">
+              <button
+                class={`icon-btn ${popover === 'look' ? 'on' : ''}`}
+                title="Appearance (,)"
+                aria-label="Appearance"
+                aria-expanded={popover === 'look'}
+                onClick={() => setPopover(popover === 'look' ? null : 'look')}
+              >
+                <Icon name="sliders" />
+              </button>
+              {appearance}
+            </div>
             <button class="icon-btn" title="Refresh" aria-label="Refresh" onClick={() => post({ type: 'refresh' })}>
               <Icon name="refresh" />
             </button>
@@ -940,6 +1164,7 @@ export function App() {
             </button>
           </div>
         )}
+        {narrow && appearance}
       </header>
 
       {narrow && drawer && <div class="drawer-back" onClick={() => setDrawer(false)} />}
@@ -976,6 +1201,13 @@ export function App() {
           onContext={(i, x, y) => {
             setPopover(null);
             setMenu({ target: { kind: 'chain', index: i }, x, y });
+          }}
+          stashes={stashes}
+          stash={openStash?.hash ?? null}
+          onStash={(hash) => showStash.current(hash)}
+          onStashContext={(hash, x, y) => {
+            setPopover(null);
+            setMenu({ target: { kind: 'stash', hash }, x, y });
           }}
         />
       )}
@@ -1017,6 +1249,7 @@ export function App() {
           {fresh && graph && (
             <NewsChip graph={graph} fresh={fresh} only={onlyNew} onOnly={setOnlyNew} onNext={nextNew} onSeen={() => post({ type: 'markSeen' })} />
           )}
+          {file && <FileChip file={file} found={changed} onNext={nextNew} onStop={() => setFile(null)} />}
           {authorPerson && (
             <div class="focus-chip">
               <Icon name="people" size={14} />
@@ -1094,6 +1327,7 @@ export function App() {
       </main>
 
       {!isGalaxy && panel}
+      {stashPanel}
 
       {menu && graph && (
         <ContextMenu
@@ -1106,8 +1340,21 @@ export function App() {
                 ? graph.chains[menu.target.index].name
                 : undefined
           }
-          items={menu.target.kind === 'commit' ? commitMenu(menu.target.index) : menu.target.kind === 'chain' ? chainMenu(menu.target.index) : mapMenu()}
+          items={menu.target.kind === 'commit' ? commitMenu(menu.target.index) : menu.target.kind === 'chain' ? chainMenu(menu.target.index) : menu.target.kind === 'stash' ? stashMenu(menu.target.hash) : mapMenu()}
           onClose={() => setMenu(null)}
+        />
+      )}
+
+      {colouring && (
+        <ColourMenu
+          {...colouring}
+          hue={picked[colorKey(colouring.branch)] ?? null}
+          dark={dark}
+          palette={palette}
+          onPick={(hue) =>
+            update(({ colors: { [colorKey(colouring.branch)]: _, ...rest } }) => ({ colors: hue ? { ...rest, [colorKey(colouring.branch)]: hue } : rest }))
+          }
+          onClose={() => setColouring(null)}
         />
       )}
 

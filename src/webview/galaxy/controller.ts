@@ -2,6 +2,7 @@
  * Owns the galaxy view: canvases, input, camera and frame loop. The Preact UI
  * drives it with the same methods and callbacks as the flat map.
  */
+import type { Hue, Look } from '../../core/settings';
 import { MathUtils, Vector3 } from 'three';
 import { STEP, buildGalaxy, type Galaxy } from '../../core/galaxy';
 import { pullTitle } from '../../core/pullStars';
@@ -177,14 +178,14 @@ export class GalaxyController {
    * With 'stay', the camera carries on as if nothing happened, even in the middle of a trip.
    * `pulls`: main is made of pull requests; `setPulls` follows with how they look.
    */
-  setGraph(data: GraphData, pose: Pose | 'stay' | null, pulls: boolean): void {
+  setGraph(data: GraphData, pose: Pose | 'stay' | null, pulls: boolean, palette: Look['palette'], picked: Record<string, Hue>): void {
     const held = pose === 'stay' && this.anchor && this.data ? { ...this.anchor, hash: this.data.commits[this.anchor.index].hash } : null;
     this.data = data;
     this.pulls = null;
     this.moonKey = '';
     this.galaxy = buildGalaxy(data, pulls);
     // Space is always dark, whatever the VS Code theme.
-    this.colors = data.chains.map((c) => branchColor(c.name, c.isMain, true));
+    this.colors = data.chains.map((c) => branchColor(c.name, c.isMain, true, palette, picked));
     const n = data.commits.length;
     this.at = { x: new Float32Array(n), y: new Float32Array(n), depth: new Float32Array(n) };
     this.hover = -1;

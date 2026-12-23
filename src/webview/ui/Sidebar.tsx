@@ -2,8 +2,9 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { barPart, branchSections, splitName } from '../../core/branchList';
 import type { Distance } from '../../core/branches';
+import type { Stash } from '../../core/types';
 import type { Model } from '../map/model';
-import { plural, relTime, shortTime } from './format';
+import { plural, relTime, shortTime, stashName } from './format';
 import { Icon } from './icons';
 import { Avatar, personKey } from './People';
 
@@ -35,6 +36,11 @@ interface Props {
   /** New commits per branch since your last visit. */
   fresh?: Map<number, number>;
   onContext(chain: number, x: number, y: number): void;
+  stashes: Stash[];
+  /** The hash of the one that shows. */
+  stash: string | null;
+  onStash(hash: string | null): void;
+  onStashContext(hash: string, x: number, y: number): void;
 }
 
 /** "17 ahead, 175 behind main", as on the map. */
@@ -58,6 +64,7 @@ export function Sidebar(p: Props) {
 
   const shown = sections.map((s) => ({ ...s, rows: s.chains.filter((i) => match(chains[i].name)) })).filter((s) => s.rows.length);
   const shownTags = tags.filter((t) => match(t.name));
+  const shownStashes = p.stashes.filter((s) => match(`${stashName(s)} ${s.branch ?? ''}`));
 
   /** Only for branches with work main doesn't have. The others have nothing to compare. */
   const farOf = (i: number) => (states[i] === 'active' || states[i] === 'quiet' ? distances.of(i) : null);
@@ -184,6 +191,53 @@ export function Sidebar(p: Props) {
         )}
       </div>
       <div class="side-scroll">
+        {/* On top, because they are easy to forget. */}
+        {shownStashes.length > 0 && (
+          <section class="side-section">
+            {head('stashes', 'Stashes', shownStashes.length)}
+            {isOpen('stashes') && (
+              <ul>
+                {shownStashes.map((s) => (
+                  <li
+                    key={s.hash}
+                    class={`side-row ${p.stash === s.hash ? 'active' : ''}`}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      p.onStashContext(s.hash, e.clientX, e.clientY);
+                    }}
+                  >
+                    <button
+                      class="side-main"
+                      aria-pressed={p.stash === s.hash}
+                      onClick={() => p.onStash(p.stash === s.hash ? null : s.hash)}
+                      title={`${stashName(s)}\nPut aside ${relTime(s.time)}${s.branch ? ` on ${s.branch}` : ''}`}
+                    >
+                      <span class="tag-icon">
+                        <Icon name="stash" size={13} />
+                      </span>
+                      <span class="name">{stashName(s)}</span>
+                      <span class="meta">{shortTime(s.time)}</span>
+                    </button>
+                    <span class="side-acts">
+                      <button
+                        class="icon-btn small"
+                        title="Apply, delete and more"
+                        aria-label={`Actions for ${stashName(s)}`}
+                        aria-haspopup="menu"
+                        onClick={(e) => {
+                          const r = e.currentTarget.getBoundingClientRect();
+                          p.onStashContext(s.hash, r.left, r.bottom + 4);
+                        }}
+                      >
+                        <Icon name="more" size={14} />
+                      </button>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
         {shown.map((s) => (
           <section key={s.id} class="side-section">
             {head(s.id, s.title, s.rows.length, s.rows)}
@@ -210,9 +264,9 @@ export function Sidebar(p: Props) {
             )}
           </section>
         )}
-        {q && !shown.length && !shownTags.length && (
+        {q && !shown.length && !shownTags.length && !shownStashes.length && (
           <div class="side-empty">
-            <p>No branch or tag has “{filter.trim()}” in its name.</p>
+            <p>No branch, tag or stash has “{filter.trim()}” in its name.</p>
             <button class="link" onClick={() => setFilter('')}>
               Clear the filter
             </button>

@@ -46,12 +46,28 @@ async function pickRepository(a: API): Promise<Repository | undefined> {
   return choice?.repo;
 }
 
-async function open(context: vscode.ExtensionContext): Promise<void> {
+async function gitOrWarn(): Promise<API | undefined> {
   const a = await getGitApi();
-  if (!a) {
-    void vscode.window.showWarningMessage('Git Graph needs the built-in Git extension. Turn on "git.enabled" in settings and try again.');
+  if (!a) void vscode.window.showWarningMessage('Git Graph needs the built-in Git extension. Turn on "git.enabled" in settings and try again.');
+  return a;
+}
+
+/** From the explorer or an editor tab, or for the file you are editing. */
+async function openFileHistory(context: vscode.ExtensionContext, uri = vscode.window.activeTextEditor?.document.uri): Promise<void> {
+  const a = await gitOrWarn();
+  if (!a) return;
+  await waitForRepository(a, 3000);
+  const repo = uri?.scheme === 'file' ? a.getRepository(uri) : null;
+  if (!uri || !repo) {
+    void vscode.window.showInformationMessage(uri ? 'This file isn’t in a git repository.' : 'Open a file first, then try again.');
     return;
   }
+  GraphPanel.show(context, a, repo, path.relative(repo.rootUri.fsPath, uri.fsPath).split(path.sep).join('/'));
+}
+
+async function open(context: vscode.ExtensionContext): Promise<void> {
+  const a = await gitOrWarn();
+  if (!a) return;
   const repo = await pickRepository(a);
   if (!repo) {
     if (a.repositories.length === 0) {
@@ -90,6 +106,7 @@ function createStatusBar(context: vscode.ExtensionContext): void {
 export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     vscode.commands.registerCommand('gitGraphMap.open', () => open(context)),
+    vscode.commands.registerCommand('gitGraphMap.fileHistory', (uri?: vscode.Uri) => openFileHistory(context, uri)),
     vscode.commands.registerCommand('gitGraphMap.refresh', () => GraphPanel.refresh()),
   );
   createStatusBar(context);

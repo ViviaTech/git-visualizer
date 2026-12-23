@@ -134,8 +134,8 @@ function stack(arches: Arch[], give: (chain: number, row: number) => void): numb
   return rows.length;
 }
 
-/** `roomy` makes the rows with names higher, when there are only a few. */
-export function branchRows(data: GraphData, states: BranchState[], axis: TimeAxis, { from, into }: Ends, skip: ReadonlySet<number>, roomy = 1): MapRows {
+/** `roomy` makes the rows with names higher, when there are only a few. `arch` is the same for finished branches. */
+export function branchRows(data: GraphData, states: BranchState[], axis: TimeAxis, { from, into }: Ends, skip: ReadonlySet<number>, roomy = 1, arch = 1): MapRows {
   const { chains, commits } = data;
   const main = chains.findIndex((c) => c.isMain);
   const y = new Float64Array(chains.length).fill(NaN);
@@ -185,8 +185,8 @@ export function branchRows(data: GraphData, states: BranchState[], axis: TimeAxi
     const list = arches.get(i);
     const got: [number, number][] = [];
     const count = list ? stack(list, (chain, row) => got.push([chain, row])) : 0;
-    for (const [chain, row] of got) y[chain] = top + (count - row - 0.5) * ARCH;
-    top += count * ARCH;
+    for (const [chain, row] of got) y[chain] = top + (count - row - 0.5) * ARCH * arch;
+    top += count * ARCH * arch;
     if (i < 0) return;
     y[i] = top + height / 2;
     top += height;

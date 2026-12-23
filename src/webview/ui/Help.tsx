@@ -11,16 +11,17 @@ const KEYS: [string, string][] = [
   ['Click a commit', 'Show its details; click it again to close them'],
   ['Click a branch', 'Show only that branch, and how it compares; click it again to stop'],
   ['Ctrl + click a commit', 'Compare it with the selected commit'],
-  ['Right-click', 'Actions: copy, compare, branch, tag, check out, merge'],
-  ['/  or  Ctrl+F', 'Search branches and commits'],
+  ['Right-click', 'Actions: copy, compare, branch, tag, check out, merge, cherry-pick, revert, colour'],
+  ['/  or  Ctrl+F', 'Search branches, commits and files'],
   ['H', 'Go to HEAD (where you are)'],
   ['0', 'Show everything'],
   ['+  /  −', 'Zoom'],
   ['←  →  ↑  ↓', 'From the selected commit to the next; with nothing selected, move around'],
   ['V', 'Next view: list, map, galaxy'],
-  ['N', 'Next commit that is new since your last visit'],
+  ['N', 'Next commit that is new since your last visit, or that changed the file you follow'],
   ['B', 'Show or hide the branch list'],
   ['A', 'Show commits by one person'],
+  [',', 'Change how it looks'],
   ['Esc', 'Stop comparing, close panels, clear focus and filters'],
 ];
 
@@ -28,18 +29,19 @@ const LIST_KEYS: [string, string][] = [
   ['Click a commit', 'Show its details; click it again to close them'],
   ['Click a branch', 'Show only that branch; click it again to stop'],
   ['Ctrl + click a commit', 'Compare it with the selected commit'],
-  ['Right-click', 'Actions: copy, compare, branch, tag, check out, merge'],
+  ['Right-click', 'Actions: copy, compare, branch, tag, check out, merge, cherry-pick, revert, colour'],
   ['↑  /  ↓', 'Previous / next commit'],
   ['Page Up  /  Page Down', 'Jump a screen'],
   ['Home  /  End', 'Newest / oldest commit'],
-  ['/  or  Ctrl+F', 'Search branches and commits'],
+  ['/  or  Ctrl+F', 'Search branches, commits and files'],
   ['H', 'Go to HEAD (where you are)'],
   ['0', 'Back to the top'],
   ['V', 'Next view: list, map, galaxy'],
-  ['N', 'Next commit that is new since your last visit'],
+  ['N', 'Next commit that is new since your last visit, or that changed the file you follow'],
   ['B', 'Show or hide the branch list'],
   ['Drag the edge of the branch list', 'Make it wider or narrower; double-click to reset'],
   ['A', 'Show commits by one person'],
+  [',', 'Change how it looks'],
   ['Esc', 'Stop comparing, close panels, clear focus and filters'],
 ];
 
@@ -56,15 +58,16 @@ const GALAXY_KEYS: [string, string][] = [
   ['Click a branch name', 'Show only that branch; click empty space to stop'],
   ['↑  →  /  ↓  ←', 'Travel to the next newer / older commit'],
   ['Ctrl + click a commit', 'Compare it with the selected commit'],
-  ['Right-click', 'Actions: copy, compare, branch, tag, check out, merge'],
-  ['/  or  Ctrl+F', 'Search branches and commits'],
+  ['Right-click', 'Actions: copy, compare, branch, tag, check out, merge, cherry-pick, revert, colour'],
+  ['/  or  Ctrl+F', 'Search branches, commits and files'],
   ['H', 'Travel to HEAD (where you are)'],
   ['0', 'Show the whole galaxy'],
   ['P', 'Replay history from the first commit; again to pause'],
   ['+  /  −', 'Closer / farther'],
   ['V', 'Next view: list, map, galaxy'],
-  ['N', 'Next commit that is new since your last visit'],
+  ['N', 'Next commit that is new since your last visit, or that changed the file you follow'],
   ['B', 'Show or hide the branch list'],
+  [',', 'Change how it looks'],
   ['Esc', 'Stop comparing, close panels, clear focus and filters'],
 ];
 
@@ -81,6 +84,9 @@ const LIST_GUIDE = (
     </li>
     <li>
       <strong>A small dot is a merge.</strong> <strong>+2</strong> next to a name means two more branches or tags are on that commit. Hover it to see which.
+    </li>
+    <li>
+      <strong>A tick, a cross or a dashed ring</strong> after a message is what the tests on GitHub said: passed, failed, or still running.
     </li>
     <li>
       <strong>The bar is how much changed</strong>: green for lines added, red for lines deleted.

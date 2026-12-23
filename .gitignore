@@ -12,3 +12,4 @@ dev/.cache/
 *.log
 .DS_Store
 *.md
+!README.md

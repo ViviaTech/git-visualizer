@@ -6,8 +6,9 @@
  * It fills its host with a canvas and, on top of that at the right edge, the names
  * the branches end at. The overview under the map belongs to it too.
  */
+import { DEFAULT_LOOK, type Density, type Look } from '../../core/settings';
 import type { Overlap } from '../../core/overlap';
-import type { AvatarRequest, PullCommit } from '../../core/types';
+import type { AvatarRequest, Check, PullCommit, Stash } from '../../core/types';
 import { plural, relTime } from '../ui/format';
 import type { Person } from '../ui/People';
 import { Camera, MAX_COL, type View } from './camera';
@@ -32,6 +33,8 @@ const NAMES_MAX = 244;
 const START_COL = 30;
 /** How close a short history gets when all of it shows. */
 const MAX_FIT = 96;
+/** How much higher rows are than usual. Lower than this, there would be no room for a message. */
+const SPACE: Record<Density, number> = { compact: 0.86, normal: 1, roomy: 1.35 };
 /** People with a row of their own. The others share the last one. */
 export const MOST_PEOPLE = 150;
 
@@ -71,6 +74,7 @@ export interface FlatMapCallbacks extends MapCallbacks {
 }
 
 export interface FlatMapState extends MapState {
+  look: Look;
   /** A row for each person instead of each branch. */
   byPeople: boolean;
   /** Who committed most comes first. */
@@ -81,9 +85,14 @@ export interface FlatMapState extends MapState {
   off: string[];
   /** For each branch, the others that changed the same files. */
   overlaps: ReadonlyMap<number, Overlap[]>;
+  /** What the tests said, per commit hash. */
+  checks: Map<string, Check | null>;
+  /** What was put aside, by the commit it was made on. */
+  stashes: Map<number, Stash[]>;
 }
 
 const EMPTY: FlatMapState = {
+  look: DEFAULT_LOOK,
   focus: -1,
   selected: -1,
   compare: -1,
@@ -99,6 +108,8 @@ const EMPTY: FlatMapState = {
   author: null,
   off: [],
   overlaps: new Map(),
+  checks: new Map(),
+  stashes: new Map(),
 };
 const NOTHING = { row: -1, commit: -1, card: -1 };
 type Who = Map<string, { name: string; count: number }>;
@@ -240,6 +251,7 @@ export class MapController {
     const before = this.state;
     const next = (this.state = { ...before, ...s });
     if (next.hidden !== before.hidden || next.byPeople !== before.byPeople || (next.byPeople && next.people !== before.people)) this.arrange((i) => i);
+    else if (next.look.mapSpace !== before.look.mapSpace) this.respace();
     else if (next.uncommitted > 0 !== before.uncommitted > 0) this.settle();
     if (next.fresh !== before.fresh) this.countNews();
     if (next.authorMask !== before.authorMask || next.fresh !== before.fresh || next.focus !== before.focus) this.overviewStale = true;
@@ -334,15 +346,33 @@ export class MapController {
     this.settle();
   }
 
+  /** Rows get another height. The one in the middle of the map stays there. */
+  private respace(): void {
+    const { cam, room } = this;
+    const { y } = this.lanes.rows;
+    const middle = cam.goal.top + room / 2;
+    let row = -1;
+    y.forEach((at, i) => {
+      if (!Number.isNaN(at) && (row < 0 || Math.abs(at - middle) < Math.abs(y[row] - middle))) row = i;
+    });
+    const from = row < 0 ? 0 : y[row] - cam.goal.top;
+    this.setRows();
+    // At the top it stays at the top.
+    if (row >= 0 && cam.goal.top > 0) cam.set({ ...cam.goal, top: this.lanes.rows.y[row] - from });
+    this.settle();
+  }
+
   /** A few rows get more room than many. */
   private setRows(): void {
     const { model: m, state: s, axis, lanes } = this;
     if (!m) return;
-    const make = (roomy: number) => (s.byPeople ? peopleRows(lanes.commits.length, roomy) : branchRows(m.data, m.states, axis, m.ends, s.hidden, roomy));
-    let rows = make(1);
-    if (this.H) {
-      const roomy = clamp(Math.floor(((this.room * 0.7) / rows.height) * 4) / 4, 1, 1.5);
-      if (roomy > 1) rows = make(roomy);
+    const space = SPACE[s.look.mapSpace];
+    const make = (roomy: number) => (s.byPeople ? peopleRows(lanes.commits.length, roomy) : branchRows(m.data, m.states, axis, m.ends, s.hidden, roomy, space));
+    let rows = make(space);
+    // Who asks for compact rows doesn't want them higher.
+    if (this.H && space >= 1) {
+      const roomy = clamp(Math.floor(((this.room * 0.7) / rows.height) * space * 4) / 4, space, 1.5);
+      if (roomy > space) rows = make(roomy);
     }
     this.lanes = { ...lanes, rows };
     this.namesStale = true;
@@ -860,6 +890,9 @@ export class MapController {
       axis,
       lanes,
       state,
+      look: state.look,
+      checks: state.checks,
+      stashes: state.stashes,
       hover,
       photo: (i) => {
         const c = commits[i];

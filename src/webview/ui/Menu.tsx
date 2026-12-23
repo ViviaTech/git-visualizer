@@ -14,10 +14,12 @@ export type MenuItem =
   | 'sep';
 
 /** Closes when you click outside or press Esc. */
-function useDismiss(ref: { current: HTMLElement | null }, onClose: () => void) {
+export function useDismiss(ref: { current: HTMLElement | null }, onClose: () => void) {
   useEffect(() => {
     const down = (e: PointerEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
+      // The button a popover hangs under closes it by itself. Closing here too would let that click open it again.
+      const own = ref.current?.closest('.pop-anchor') ?? ref.current;
+      if (own && !own.contains(e.target as Node)) onClose();
     };
     const key = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -37,7 +39,7 @@ function useDismiss(ref: { current: HTMLElement | null }, onClose: () => void) {
 }
 
 /** When a menu closes, the keyboard goes back to where it was. */
-function useReturnFocus(ref: { current: HTMLElement | null }) {
+export function useReturnFocus(ref: { current: HTMLElement | null }) {
   // While rendering for the first time, the menu hasn't taken the focus yet.
   const [before] = useState(() => document.activeElement as HTMLElement | null);
   useLayoutEffect(() => {

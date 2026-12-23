@@ -1,7 +1,8 @@
 /** The panel on the right that shows one commit: message, people, files. */
 import { pullTitle } from '../../core/pullStars';
-import type { CommitDetails, FileChange, GraphData, PullCommits } from '../../core/types';
-import { fullDate, plural, relTime } from './format';
+import type { Check, CommitDetails, FileChange, GraphData, PullCommits, Stash } from '../../core/types';
+import { CheckChip } from './Check';
+import { fullDate, plural, relTime, stashName } from './format';
 import { Icon } from './icons';
 import { Avatar } from './People';
 import { post } from './vscode';
@@ -23,6 +24,14 @@ interface Props {
   pull?: { number: number; title: string; url: string };
   /** This commit is a whole pull request, squashed. */
   squashed?: Squashed;
+  check?: Check | null;
+  /** "owner/repo" on GitHub. */
+  repo?: string;
+  /** Put aside while this was the newest commit. */
+  stashes?: Stash[];
+  onStash(hash: string): void;
+  /** Show every commit that changed a file. */
+  onHistory(path: string, from?: string): void;
 }
 
 interface Squashed {
@@ -37,7 +46,7 @@ interface Squashed {
 /** Original commits listed before a link to the rest. */
 const LISTED = 12;
 
-export function Details({ data, colors, index, details, error, onRetry, onClose, onGoTo, onFocus, photo, pull, squashed }: Props) {
+export function Details({ data, colors, index, details, error, onRetry, onClose, onGoTo, onFocus, photo, pull, squashed, check, repo, stashes, onStash, onHistory }: Props) {
   const c = data.commits[index];
   const ch = data.chains[c.chain];
   const refs = data.refs.filter((r) => r.commit === index && !(r.name === ch.name && ch.tip === index));
@@ -83,6 +92,13 @@ export function Details({ data, colors, index, details, error, onRetry, onClose,
               <Icon name="external" size={12} />#{squashed.number}
             </button>
           )}
+          {check && <CheckChip check={check} repo={repo} hash={c.hash} />}
+          {stashes?.map((s) => (
+            <button key={s.hash} class="chip stash" title="Show this stash" onClick={() => onStash(s.hash)}>
+              <Icon name="stash" size={12} />
+              <span>{stashName(s)}</span>
+            </button>
+          ))}
           {refs.map((r) => (
             <span key={r.name} class="chip ref">
               {r.kind === 'tag' && <Icon name="tag" size={12} />}
@@ -121,7 +137,13 @@ export function Details({ data, colors, index, details, error, onRetry, onClose,
             </span>
           )}
         </div>
-        <FileList files={details?.files} error={error} onRetry={onRetry} onOpen={(f) => post({ type: 'openDiff', hash: c.hash, firstParent, path: f.path, oldPath: f.oldPath })} />
+        <FileList
+          files={details?.files}
+          error={error}
+          onRetry={onRetry}
+          onOpen={(f) => post({ type: 'openDiff', hash: c.hash, firstParent, path: f.path, oldPath: f.oldPath })}
+          onHistory={(f) => onHistory(f.path, c.hash)}
+        />
       </div>
     </aside>
   );
@@ -183,10 +205,12 @@ interface FileListProps {
   error: string | undefined;
   onRetry(): void;
   onOpen(f: FileChange): void;
+  /** Show every commit that changed this file. */
+  onHistory(f: FileChange): void;
 }
 
 /** Changed files with +/− bars. While `files` is undefined, shows a loading skeleton. */
-export function FileList({ files, error, onRetry, onOpen }: FileListProps) {
+export function FileList({ files, error, onRetry, onOpen, onHistory }: FileListProps) {
   const maxChange = Math.max(1, ...(files ?? []).map((f) => (f.added ?? 0) + (f.deleted ?? 0)));
   return (
     <>
@@ -225,6 +249,9 @@ export function FileList({ files, error, onRetry, onOpen }: FileListProps) {
                   <Icon name="file" size={14} />
                   <span class="fname">{name}</span>
                   {dir && <span class="fdir">{dir}</span>}
+                </button>
+                <button class="icon-btn small file-history" title="Show only the commits that changed this file" aria-label={`History of ${f.path}`} onClick={() => onHistory(f)}>
+                  <Icon name="history" size={14} />
                 </button>
                 {f.added === null ? (
                   <span class="muted small">binary</span>

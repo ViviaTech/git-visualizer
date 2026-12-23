@@ -7,14 +7,16 @@
  * depends on the room there is: from far away only how many there were, then a dot,
  * then whoever made it, then the message.
  */
-import { Backdrop } from '../list/backdrop';
+import type { Look } from '../../core/settings';
+import type { Check, Stash } from '../../core/types';
+import { Ground } from '../list/backdrop';
 import type { Unit } from '../list/groups';
-import { drawCard, drawCommit, drawPerson, drawRing, fit, groundOf, roundRect, withAlphaAny } from '../paint';
+import { drawCard, drawCheck, drawCommit, drawDot, drawPerson, drawRing, fit, roundRect, withAlphaAny } from '../paint';
 import { plural } from '../ui/format';
 import type { Camera } from './camera';
 import type { Model } from './model';
 import { isFinished, type MapRows } from './rows';
-import { blend, inkOn, quietInk, withAlpha, type Theme } from './theme';
+import { blend, inkOn, quietInk, quietLine, withAlpha, type Theme } from './theme';
 import { OVER, beadCards, cardNames, firstAfter, overName, pause, stretches, unitAt, type Stretch, type TimeAxis } from './time';
 
 /** The month on top, and the heading of the cards below it. */
@@ -90,6 +92,11 @@ export interface Frame {
   axis: TimeAxis;
   lanes: Lanes;
   state: MapState;
+  look: Look;
+  /** What the tests said, per commit hash. */
+  checks: Map<string, Check | null>;
+  /** What was put aside, by the commit it was made on. */
+  stashes: Map<number, Stash[]>;
   hover: { row: number; commit: number; card: number };
   photo(commit: number): HTMLImageElement | null;
   personKey(name: string, email: string): string;
@@ -160,7 +167,6 @@ interface Face {
 }
 
 export class Painter {
-  private readonly backdrop = new Backdrop();
   private readonly faces = new WeakMap<Stretch, Face[]>();
   /** For the cards in use now. */
   private marks: { cards: Stretch[]; rows: Map<number[], ReturnType<typeof perCard>> } = { cards: [], rows: new Map() };
@@ -171,10 +177,13 @@ export class Painter {
   draw(f: Frame): { hits: Hits; background: string } {
     const { ctx } = this;
     const { W, H, edge, axis, cam, theme: t } = f;
-    const ground = groundOf(t);
+    const { colors, data } = f.model;
+    const { focus } = f.state;
+    const here = data.commits[data.head]?.chain ?? Math.max(0, data.chains.findIndex((c) => c.isMain));
+    const ground = new Ground(t, { color: colors[focus >= 0 ? focus : here] ?? '#808080', x: edge * 0.3, width: W, glow: f.look.glow });
     const hits: Hits = { unit: unitAt(axis, cam.col), labels: [], tags: [], beads: [], work: null };
     ctx.clearRect(0, 0, W, H);
-    if (!axis.days.length) return { hits, background: ground };
+    if (!axis.days.length) return { hits, background: ground.css };
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.textBaseline = 'middle';
@@ -194,18 +203,7 @@ export class Painter {
     });
     p.headings();
 
-    if (t.plain) return { hits, background: ground };
-    const { colors, data } = f.model;
-    const main = Math.max(0, data.chains.findIndex((c) => c.isMain));
-    const here = data.commits[data.head]?.chain ?? main;
-    const { focus } = f.state;
-    const lights = this.backdrop.paint(ctx, W, H, {
-      color: colors[focus >= 0 ? focus : here],
-      x: edge * 0.3,
-      dark: t.dark,
-      lines: (c, width) => p.glow(c, width),
-    });
-    return { hits, background: `${lights}, ${ground}` };
+    return { hits, background: ground.css };
   }
 
   /** Who committed in a card, most first. */
@@ -250,13 +248,12 @@ class Pass {
   constructor(
     private readonly ctx: CanvasRenderingContext2D,
     private readonly f: Frame,
-    /** The solid colour closest to what is behind it all. */
-    private readonly ground: string,
+    private readonly ground: Ground,
     private readonly hits: Hits,
     private readonly painter: Painter,
   ) {
     const { col } = f.cam;
-    this.level = col < DOTS_AT ? 'beads' : col < FACES_AT ? 'dots' : 'faces';
+    this.level = col < DOTS_AT ? 'beads' : col < FACES_AT || !f.look.faces ? 'dots' : 'faces';
     this.list = stretches(f.axis, hits.unit);
     this.main = f.model.data.chains.findIndex((c) => c.isMain);
   }
@@ -304,11 +301,11 @@ class Pass {
     return isFinished(this.f.model.states[chain]);
   }
 
-  /** A finished branch is halfway to grey, as in the list. */
+  /** A finished branch is mostly grey, as in the list. */
   private color(chain: number): string {
     const { model, state, theme, lanes } = this.f;
     const c = model.colors[chain];
-    return state.dimMerged && !lanes.people && this.finished(chain) && !this.strong(chain) ? blend(c, theme.muted, 0.5) : c;
+    return state.dimMerged && !lanes.people && this.finished(chain) && !this.strong(chain) ? quietLine(c, theme) : c;
   }
 
   private alpha(chain: number): number {
@@ -335,7 +332,7 @@ class Pass {
     ctx.beginPath();
     ctx.rect(0, 0, edge - GAP, H);
     ctx.clip();
-    for (const [, x0, x1, at] of this.visible()) drawCard(ctx, t, x0, STRIP_H, Math.max(2, x1 - x0), H - STRIP_H, at === hover.card ? 2 : 1);
+    for (const [, x0, x1, at] of this.visible()) drawCard(ctx, t, x0, STRIP_H, Math.max(2, x1 - x0), H - STRIP_H, at === hover.card ? 1.6 : 1);
     ctx.restore();
     // The names have a card too.
     drawCard(ctx, t, edge, STRIP_H, W - edge - 8, H - STRIP_H);
@@ -355,21 +352,21 @@ class Pass {
       if (!lanes.people && row === head) {
         // The same light as on the row of HEAD in the list.
         const light = ctx.createLinearGradient(edge, 0, W - 12, 0);
-        light.addColorStop(0, withAlphaAny(c, t.dark ? 0.28 : 0.18));
+        light.addColorStop(0, withAlphaAny(c, t.dark ? 0.18 : 0.12));
         light.addColorStop(1, withAlphaAny(c, 0));
         ctx.fillStyle = light;
         roundRect(ctx, edge + 4, y, W - edge - 16, h, 6);
         ctx.fill();
       }
       const chosen = !lanes.people && row === s.focus;
-      const strength = chosen ? (t.dark ? 0.24 : 0.16) : row === hover.row ? (t.dark ? 0.12 : 0.08) : 0;
+      const strength = chosen ? (t.dark ? 0.16 : 0.12) : row === hover.row ? (t.dark ? 0.08 : 0.06) : 0;
       if (!strength) continue;
       ctx.fillStyle = withAlphaAny(c, lanes.people ? strength / 2 : strength);
       roundRect(ctx, 4, y, W - 16, h, 6);
       ctx.fill();
       if (!chosen && !t.plain) continue;
       ctx.lineWidth = 1;
-      ctx.strokeStyle = withAlphaAny(c, 0.7);
+      ctx.strokeStyle = withAlphaAny(c, t.plain ? 0.9 : 0.5);
       roundRect(ctx, 4.5, y + 0.5, W - 17, h - 1, 6);
       ctx.stroke();
     }
@@ -485,8 +482,8 @@ class Pass {
       ctx.strokeStyle = this.color(i);
       if (!done) {
         // From the newest commit to the name.
-        ctx.globalAlpha = this.alpha(i) * (isHead || strong ? 0.8 : 0.32);
-        ctx.lineWidth = 1.5;
+        ctx.globalAlpha = this.alpha(i) * (isHead || strong ? 0.7 : 0.3);
+        ctx.lineWidth = 1;
         if (i === working) ctx.setLineDash([3, 4]);
         ctx.beginPath();
         ctx.moveTo(Math.max(0, Math.min(edge, this.xOf(tip))), this.y(i));
@@ -495,7 +492,7 @@ class Pass {
         ctx.setLineDash([]);
       }
       ctx.globalAlpha = this.alpha(i);
-      ctx.lineWidth = (isMain ? 4 : done ? 1.6 : 2.4) * thin + (strong && !isMain ? 0.8 : 0);
+      ctx.lineWidth = (isMain ? 3 : done ? 1.4 : 2) * thin + (strong && !isMain ? 0.8 : 0);
       ctx.save();
       ctx.beginPath();
       ctx.rect(0, 0, edge, f.H);
@@ -541,22 +538,6 @@ class Pass {
       ctx.lineTo(f.edge + 9, y);
       ctx.stroke();
     });
-  }
-
-  /** The light of the open branches, on the tiny canvas that blurs it. */
-  glow(c: CanvasRenderingContext2D, width: number): void {
-    if (this.f.lanes.people) return;
-    const { model, state: s } = this.f;
-    const { chains } = model.data;
-    c.lineCap = 'round';
-    for (const i of this.order()) {
-      if (this.finished(i) && s.focus !== i) continue;
-      const near = i === this.main || chains[i].isHead || i === s.focus;
-      c.globalAlpha = this.alpha(i) * (near ? 1 : 0.6);
-      c.strokeStyle = model.colors[i];
-      c.lineWidth = near ? width * 1.2 : width;
-      this.trace(c, i, this.leg(i));
-    }
   }
 
   // --- Commits -----------------------------------------------------------------------------------
@@ -617,7 +598,7 @@ class Pass {
       this.ctx.stroke();
       return;
     }
-    this.disc(x + r * 0.75, y - r * 0.75, 5, this.ground);
+    this.disc(x + r * 0.75, y - r * 0.75, 5, this.ground.card(x, y));
     this.disc(x + r * 0.75, y - r * 0.75, 3.5, this.f.theme.accent);
   }
 
@@ -635,19 +616,23 @@ class Pass {
         const c = commits[i];
         const x = this.xOf(i);
         const alpha = this.commitAlpha(i);
-        const color = blend(this.color(c.chain), this.ground, alpha);
+        const ground = this.ground.card(x, y);
+        const color = blend(this.color(c.chain), ground, alpha);
         const merge = c.parents.length > 1;
         const r = this.radius(i);
         ctx.globalAlpha = 1;
         if (this.level === 'faces' && !merge && !lanes.people && !this.finished(c.chain)) {
-          drawCommit(ctx, t.font, { x, y, r, color, ground: this.ground, alpha, author: c.author, photo: f.photo(i), merge, head: i === head });
-        } else {
-          if (i === head) this.disc(x, y, r + 4, withAlpha(color, 0.4));
-          else if (r > 2.4) this.disc(x, y, r + 1.5, this.ground);
-          this.disc(x, y, r, color);
-        }
+          drawCommit(ctx, t.font, { x, y, r, color, ground, alpha, author: c.author, photo: f.photo(i), merge, head: i === head });
+        } else drawDot(ctx, x, y, r, color, ground, i === head);
         ctx.globalAlpha = 1;
         if (s.fresh?.[i]) this.spark(x, y, r);
+        // Only on the newest commit of a branch, where it matters.
+        const check = !lanes.people && r >= 5 && model.data.chains[c.chain].tip === i && !this.finished(c.chain) && f.checks.get(c.hash);
+        if (check && alpha > 0.5) {
+          const [cx, cy] = [x + r * 0.8, y + r * 0.8];
+          this.disc(cx, cy, 6, ground);
+          drawCheck(ctx, t, cx, cy, 3.2, check);
+        }
         if (i === s.selected || i === s.compare) drawRing(ctx, t, x, y, r, i === s.compare);
         else if (i === f.hover.commit) {
           ctx.beginPath();
@@ -672,7 +657,6 @@ class Pass {
       // The arches are close together, so theirs stay out of the way.
       if (!lanes.people && this.finished(row)) continue;
       const y = this.y(row);
-      const ink = lanes.people ? blend(t.fg, this.ground, 0.62) : this.color(row);
       const alpha = lanes.people ? 1 : this.alpha(row);
       for (const { card, commits } of this.painter.marksOf(lanes.commits[row], f, cards)) {
         const x0 = this.x(card.x0) + gap;
@@ -684,10 +668,12 @@ class Pass {
         const middle = commits.reduce((sum, i) => sum + axis.pos[i], 0) / commits.length;
         // Always inside its own card, so two never touch.
         const x = Math.max(x0 + r, Math.min(x1 - r, this.x(middle)));
-        const color = blend(ink, this.ground, n ? alpha : Math.min(alpha, 0.25));
+        const ground = this.ground.card(x, y);
+        const ink = lanes.people ? blend(t.fg, ground, 0.62) : this.color(row);
+        const color = blend(ink, ground, n ? alpha : Math.min(alpha, 0.25));
         const hovered = f.hover.commit >= 0 && commits.includes(f.hover.commit);
         if (!lanes.people && commits.includes(head)) this.disc(x, y, r + 4, withAlpha(color, 0.35));
-        else this.disc(x, y, r + 1.5, this.ground);
+        else this.disc(x, y, r + 1.5, ground);
         this.disc(x, y, r, color);
         if (r >= 8 && n > 1) {
           ctx.font = `700 ${n > 99 ? 9 : 10}px ${t.font}`;
@@ -715,7 +701,7 @@ class Pass {
     const y = this.y(commits[head].chain);
     if (x > f.edge || x < 0) return;
     ctx.globalAlpha = 1;
-    this.disc(x, y, R + 1, this.ground);
+    this.disc(x, y, R + 1, this.ground.behind(x, y));
     ctx.setLineDash([3, 3]);
     ctx.lineWidth = 2;
     ctx.strokeStyle = model.colors[commits[head].chain];
@@ -734,7 +720,7 @@ class Pass {
   private halo(text: string, x: number, y: number, ink: string): void {
     const { ctx } = this;
     ctx.lineWidth = 4;
-    ctx.strokeStyle = this.ground;
+    ctx.strokeStyle = this.ground.card(x, y);
     ctx.strokeText(text, x, y);
     ctx.fillStyle = ink;
     ctx.fillText(text, x, y);
@@ -773,7 +759,8 @@ class Pass {
     const below = new Map<number, number>();
     if (lanes.people) return below;
     const all: { commit: number; names: string[]; tag: boolean; release: boolean }[] = [];
-    for (const [commit, refs] of model.refsAt) {
+    for (const commit of new Set([...model.refsAt.keys(), ...f.stashes.keys()])) {
+      const refs = model.refsAt.get(commit) ?? [];
       const { chain } = commits[commit];
       if (!this.onMap(commit) || this.finished(chain)) continue;
       const x = this.xOf(commit);
@@ -784,6 +771,8 @@ class Pass {
       const release = tags.some(isRelease);
       if (this.level === 'beads' && !release) continue;
       const others = refs.filter((r) => r.kind !== 'tag' && r.name !== own && !(commit === chains[chain].tip && r.name.replace(/^[^/]+\//, '') === own)).map((r) => r.name);
+      const stashes = f.stashes.get(commit)?.length ?? 0;
+      if (stashes) others.push(plural(stashes, 'stash', 'stashes'));
       const names = [...tags.sort((a, b) => Number(isRelease(b)) - Number(isRelease(a))), ...others];
       if (names.length) all.push({ commit, names, tag: tags.length > 0, release });
     }
@@ -805,7 +794,7 @@ class Pass {
       const c = this.color(chain);
       ctx.globalAlpha = this.commitAlpha(commit) < 0.5 ? 0.35 : 1;
       roundRect(ctx, box.x + 0.5, box.y + 0.5, box.w - 1, box.h - 1, 5);
-      ctx.fillStyle = this.ground;
+      ctx.fillStyle = this.ground.card(box.x, box.y);
       ctx.fill();
       ctx.lineWidth = 1;
       ctx.strokeStyle = commit === s.selected ? t.fg : withAlpha(c, 0.65);
@@ -937,6 +926,6 @@ class Pass {
     const right = Math.min(x1, edge - GAP) - pad;
     if (right - facesW < end + 8) return;
     // Whoever did most is on the left, on top of the others.
-    for (let k = faces - 1; k >= 0; k--) drawPerson(ctx, t, this.ground, people[k], f.photo(people[k].commit), right - facesW + 9 + k * 14, STRIP_H + 21);
+    for (let k = faces - 1; k >= 0; k--) drawPerson(ctx, t, this.ground.card(right, STRIP_H + 21), people[k], f.photo(people[k].commit), right - facesW + 9 + k * 14, STRIP_H + 21);
   }
 }

@@ -3,9 +3,9 @@
  * module, so the dev preview can use it too.
  */
 import { execFile } from 'node:child_process';
-import { LOG_FORMAT, REF_FORMAT, parseLog, parseNumstatZ, parseRefs } from '../core/parse';
+import { LOG_FORMAT, REF_FORMAT, STASH_FORMAT, parseLog, parseNumstatZ, parseRefs, parseStashes } from '../core/parse';
 import { isSideFile, mainFolder } from '../core/pullStars';
-import type { CommitArea, CommitDetails, CompareResult, FileChange, Me, RepoSnapshot } from '../core/types';
+import type { CommitArea, CommitDetails, CompareResult, FileChange, Me, RepoState, Stash, Sync } from '../core/types';
 
 export interface ReadOptions {
   maxCommits: number;
@@ -44,30 +44,56 @@ async function tryGit(gitPath: string, cwd: string, args: string[]): Promise<str
   }
 }
 
-/** Where HEAD and all branches and tags are. */
-export type RefState = Pick<RepoSnapshot, 'head' | 'headBranch' | 'refs'>;
+/** Where HEAD and all branches, tags and stashes are. */
+export type RefState = Pick<RepoState, 'head' | 'headBranch' | 'refs' | 'stashes' | 'sync'>;
 
-/** The same text for as long as no commit, checkout, fetch, branch or tag changed anything. */
-export const refKey = ({ head, headBranch, refs }: RefState): string =>
-  JSON.stringify([head, headBranch, refs.map((r) => [r.kind, r.name, r.hash])]);
+/** The same text for as long as no commit, checkout, fetch, branch, tag or stash changed anything. */
+export const refKey = ({ head, headBranch, refs, stashes, sync }: RefState): string =>
+  JSON.stringify([head, headBranch, refs.map((r) => [r.kind, r.name, r.hash]), stashes.map((s) => s.hash), sync]);
+
+export async function readStashes(gitPath: string, cwd: string): Promise<Stash[]> {
+  return parseStashes((await tryGit(gitPath, cwd, ['stash', 'list', `--format=${STASH_FORMAT}`])) ?? '');
+}
+
+/** What there is to push and to pull on the branch you are on. Doesn't use the network. */
+export async function readSync(gitPath: string, cwd: string): Promise<Sync | null> {
+  const [heads, remotes] = await Promise.all([
+    tryGit(gitPath, cwd, ['for-each-ref', '--format=%(HEAD)%1f%(refname)%1f%(upstream)%1f%(upstream:short)%1f%(upstream:remotename)%1f%(upstream:remoteref)', 'refs/heads']),
+    tryGit(gitPath, cwd, ['remote']),
+  ]);
+  const names = (remotes ?? '').split(/\r?\n/).filter(Boolean);
+  const here = heads?.split(/\r?\n/).find((line) => line.startsWith('*'));
+  if (!here || !names.length) return null;
+  const [, own, full, short, remote, ref] = here.split('\x1f');
+  // A branch can also follow another one in the same repository. There is nothing to send then.
+  if (remote === '.') return null;
+  // Fails when the branch over there was deleted. Then it can be published again.
+  const count = full ? await tryGit(gitPath, cwd, ['rev-list', '--left-right', '--count', `HEAD...${full}`, '--']) : null;
+  if (count === null) return { upstream: null, remote: names.includes('origin') ? 'origin' : names[0], ref: own, ahead: 0, behind: 0 };
+  const [ahead, behind] = count.trim().split(/\s+/).map(Number);
+  return { upstream: short, remote, ref, ahead, behind };
+}
 
 /** Quick to read, so it can tell whether the history needs to load again. */
 export async function readRefs(gitPath: string, cwd: string, includeRemotes: boolean): Promise<RefState> {
-  const [headOut, branchOut, refsOut] = await Promise.all([
+  const [headOut, branchOut, refsOut, stashes, sync] = await Promise.all([
     tryGit(gitPath, cwd, ['rev-parse', '--verify', '-q', 'HEAD']),
     tryGit(gitPath, cwd, ['symbolic-ref', '-q', '--short', 'HEAD']),
     runGit(gitPath, cwd, ['for-each-ref', `--format=${REF_FORMAT}`, 'refs/heads', 'refs/remotes', 'refs/tags']),
+    readStashes(gitPath, cwd),
+    readSync(gitPath, cwd),
   ]);
   const refs = parseRefs(refsOut).filter((r) => includeRemotes || r.kind !== 'remote');
-  return { head: headOut?.trim() || null, headBranch: branchOut?.trim() || null, refs };
+  return { head: headOut?.trim() || null, headBranch: branchOut?.trim() || null, refs, stashes, sync };
 }
 
-export async function readSnapshot(gitPath: string, cwd: string, opts: ReadOptions): Promise<RepoSnapshot> {
-  const { head, headBranch, refs } = await readRefs(gitPath, cwd, opts.includeRemotes);
+export async function readSnapshot(gitPath: string, cwd: string, opts: ReadOptions): Promise<RepoState> {
+  const state = await readRefs(gitPath, cwd, opts.includeRemotes);
+  const { head, refs } = state;
 
   // An empty repository has no commits to show.
   if (!head && refs.length === 0) {
-    return { commits: [], refs: [], head: null, headBranch, truncated: false };
+    return { ...state, commits: [], truncated: false };
   }
 
   const args = ['log', '--date-order', `--format=${LOG_FORMAT}`, `-n${opts.maxCommits}`, '--branches', '--tags'];
@@ -75,7 +101,7 @@ export async function readSnapshot(gitPath: string, cwd: string, opts: ReadOptio
   if (head) args.push('HEAD');
   args.push('--');
   const commits = parseLog(await runGit(gitPath, cwd, args));
-  return { commits, refs, head, headBranch, truncated: commits.length >= opts.maxCommits };
+  return { ...state, commits, truncated: commits.length >= opts.maxCommits };
 }
 
 const HASH = /^[0-9a-f]{7,64}$/;
@@ -128,6 +154,50 @@ export async function readCommitDetails(
     runGit(gitPath, cwd, diffArgs),
   ]);
   return { hash, message: message.trim(), files: parseNumstatZ(numstat) };
+}
+
+/** The changes in a stash. New files are in a commit of their own, its third parent. */
+export async function readStashDetails(gitPath: string, cwd: string, hash: string): Promise<CommitDetails> {
+  const [details, extra] = await Promise.all([
+    readCommitDetails(gitPath, cwd, hash, undefined),
+    tryGit(gitPath, cwd, ['rev-parse', '--verify', '-q', `${hash}^3`]),
+  ]);
+  const at = extra?.trim();
+  if (!at) return details;
+  const added = await readCommitDetails(gitPath, cwd, at, undefined);
+  return { ...details, files: [...details.files, ...added.files.map((f) => ({ ...f, at }))] };
+}
+
+/** More files than this don't help a search, and take long to send. */
+const MOST_FILES = 30000;
+
+/** The files git knows about, from the top of the repository. */
+export async function readFiles(gitPath: string, cwd: string): Promise<string[]> {
+  const out = await runGit(gitPath, cwd, ['ls-files', '-z', '--cached', '--others', '--exclude-standard']);
+  return [...new Set(out.split('\0').filter(Boolean))].slice(0, MOST_FILES);
+}
+
+/**
+ * Every commit on any branch that changed a file. Follows the file back through
+ * its older names, from HEAD or from `from`, a commit that is known to have it.
+ */
+export async function readFileHistory(gitPath: string, cwd: string, path: string, opts: { includeRemotes: boolean; from?: string }): Promise<string[]> {
+  if (opts.from && !HASH.test(opts.from)) throw new Error('Invalid commit hash');
+  // A name like "[id].ts" is a name, not a pattern.
+  // With -c, git names the file for a merge only when it is different from both sides. Other merges just pass it on.
+  const log = async (args: string[]) => {
+    const out = await runGit(gitPath, cwd, ['--literal-pathspecs', 'log', '-c', '--name-only', '--format=%x1e%H', ...args, '--', path]);
+    return out.split('\x1e').flatMap((entry) => {
+      const [hash, ...names] = entry.split(/\r?\n/).filter(Boolean);
+      return names.length ? [hash] : [];
+    });
+  };
+  const [everywhere, before] = await Promise.all([
+    // Without --full-history, git leaves out branches that ended up the same.
+    log(['--full-history', '--branches', '--tags', ...(opts.includeRemotes ? ['--remotes'] : []), opts.from ?? 'HEAD']),
+    log(['--follow', opts.from ?? 'HEAD']).catch(() => []),
+  ]);
+  return [...new Set([...everywhere, ...before])];
 }
 
 /** Files that differ between two commits. `from` is the older one. */

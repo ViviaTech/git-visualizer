@@ -6,12 +6,19 @@ const TIGHTEST = 7;
 /** Room for one branch: its photo and some air. */
 const ONE_BRANCH = 32;
 /** The message never gets narrower than this because of the graph. */
-const MESSAGE = 155;
+const MESSAGE = 175;
+/** What the tests said. */
+const CHECK = 20;
+
+/** Below this width a row only has room for the message and the date. */
+export const NARROW = 540;
 
 export interface Columns {
   label: number;
   /** The author's name, when there is room for it. */
   author: number;
+  /** What the tests said, once any commit here has tests. */
+  check: number;
   changes: number;
   date: number;
   /** Show the number of changed lines next to the bar. */
@@ -22,16 +29,17 @@ export interface Columns {
 
 /**
  * Depends only on the width of the list and `names`, the room its longest branch
- * name needs, so columns never come and go while you scroll.
+ * name needs, so columns never come and go while you scroll. `show` is what the person wants to see.
  */
-export function columnsFor(width: number, names = Infinity): Columns {
+export function columnsFor(width: number, names = Infinity, show: { authors: boolean; changes: boolean; checks?: boolean } = { authors: true, changes: true }): Columns {
   return {
     label: Math.round(Math.min(Math.max(96, Math.min(230, width * 0.24)), Math.max(64, names))),
-    author: width >= 860 ? 132 : 0,
-    changes: width >= 640 ? 104 : width >= 540 ? 60 : 0,
-    date: width >= 540 ? 88 : 58,
+    author: show.authors && width >= 860 ? 132 : 0,
+    check: show.checks ? CHECK : 0,
+    changes: !show.changes ? 0 : width >= 860 ? 104 : width >= 640 ? 84 : width >= NARROW ? 60 : 0,
+    date: width >= NARROW ? 88 : 58,
     count: width >= 640,
-    shortDate: width < 540,
+    shortDate: width < NARROW,
   };
 }
 
@@ -42,7 +50,7 @@ export interface GraphSize {
 
 /** Room for `branches` side by side. */
 export function graphSize(branches: number, width: number, c: Columns): GraphSize {
-  const most = Math.min(Math.max(110, width * 0.3), width - c.label - c.author - c.changes - c.date - MESSAGE);
+  const most = Math.min(Math.max(110, width * 0.3), width - c.label - c.author - c.check - c.changes - c.date - MESSAGE);
   const full = ONE_BRANCH + (branches - 1) * BRANCH_GAP;
   const w = Math.max(ONE_BRANCH, Math.min(full, most));
   return { width: w, gap: branches > 1 ? Math.max(TIGHTEST, (w - ONE_BRANCH) / (branches - 1)) : BRANCH_GAP };

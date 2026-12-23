@@ -16,7 +16,8 @@ body {
   /* Fields and switches are pressed into the frame. */
   --well: color-mix(in srgb, #000 24%, transparent);
   --raised: color-mix(in oklab, var(--frame) 86%, var(--fg));
-  --glow-part: 26%;
+  /* The colour around everything, with its slider all the way up. */
+  --glow-most: 40%;
   --fg: var(--vscode-foreground, #cccccc);
   --muted: var(--vscode-descriptionForeground, #9d9d9d);
   --border: color-mix(in srgb, var(--fg) 14%, transparent);
@@ -50,7 +51,7 @@ body.vscode-light {
   --line: color-mix(in oklab, var(--bg) 88%, var(--fg));
   --well: color-mix(in srgb, var(--fg) 7%, transparent);
   --raised: var(--bg);
-  --glow-part: 15%;
+  --glow-most: 32%;
   --muted: color-mix(in oklab, var(--vscode-descriptionForeground, #717171) 65%, var(--fg));
   --shadow: rgba(20, 30, 50, 0.14);
 }
@@ -65,7 +66,7 @@ body.vscode-high-contrast-light {
   --border: var(--vscode-contrastBorder, var(--fg));
   --well: transparent;
   --raised: var(--bg);
-  --glow-part: 0%;
+  --glow-most: 0%;
 }
 
 /* Without tints and shadows, only lines tell things apart. */
@@ -218,7 +219,7 @@ kbd {
     'side map details';
   height: 100%;
   /* One surface behind the toolbar and both sides, lit from the corner by the branch you are on. */
-  background: radial-gradient(520px 420px at 0 0, color-mix(in oklab, var(--glow) var(--glow-part), transparent), transparent) var(--frame);
+  background: radial-gradient(520px 420px at 0 0, color-mix(in oklab, var(--glow) calc(var(--glow-most) * var(--glow-level, 0.25)), transparent), transparent) var(--frame);
   transition: --glow 400ms ease-out;
 }
 
@@ -432,8 +433,8 @@ kbd {
   margin: 0 0 8px 8px;
   padding: 12px;
   border-radius: 10px;
-  background: color-mix(in oklab, var(--c) 14%, var(--bg));
-  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--c) 32%, transparent);
+  background: color-mix(in oklab, var(--c) 9%, var(--bg));
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--c) 20%, transparent);
 }
 
 .here-main {
@@ -704,7 +705,7 @@ kbd {
   position: relative;
   flex-shrink: 0;
   width: 44px;
-  height: 4px;
+  height: 3px;
 }
 
 .far::before {
@@ -2228,7 +2229,7 @@ canvas.map {
 /* The rows as text, for screen readers. They lie on top of the drawn ones and let the mouse through. */
 .list-rows {
   /* The heading on top covers this much, so getting the focus doesn't scroll the list. */
-  scroll-margin-top: 34px;
+  scroll-margin-top: 38px;
   position: absolute;
   top: 0;
   left: 0;
@@ -2253,7 +2254,6 @@ canvas.map {
   align-items: center;
   gap: 2px;
   height: 26px;
-  margin-top: 2px;
   padding: 1px;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -2793,6 +2793,435 @@ canvas.map {
   overflow-wrap: anywhere;
 }
 
+/* ---------- Appearance ---------- */
+.popover.look {
+  width: 304px;
+  max-height: min(calc(100vh - 56px), 700px);
+  padding: 8px;
+  overflow-y: auto;
+}
+
+.look-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 36px;
+  padding: 0 8px;
+}
+
+label.look-row {
+  border-radius: var(--r);
+  cursor: pointer;
+}
+
+label.look-row:not(.tall):hover {
+  background: var(--hover);
+}
+
+.look-row.tall {
+  flex-wrap: wrap;
+  gap: 0 12px;
+  padding: 8px 8px 4px;
+}
+
+.look-value {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.look-title {
+  margin-top: 8px;
+  padding: 12px 8px 4px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.look-foot {
+  margin-top: 8px;
+  padding: 8px 8px 0;
+  border-top: 1px solid var(--border);
+}
+
+.look-foot .link {
+  height: 24px;
+}
+
+.look-foot .link:disabled {
+  color: var(--muted);
+  text-decoration: none;
+  cursor: default;
+}
+
+.look .seg button {
+  height: 24px;
+  padding: 0 8px;
+}
+
+.swatches {
+  display: inline-flex;
+}
+
+.swatches i {
+  width: 10px;
+  height: 10px;
+  margin-left: -3px;
+  border-radius: 50%;
+}
+
+.swatches i:first-child {
+  margin-left: 0;
+}
+
+/* The track shows what it does: from nothing to all of the branch's colour. */
+.look input[type='range'] {
+  appearance: none;
+  width: 100%;
+  height: 28px;
+  margin: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.look input[type='range']::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 3px;
+  background: linear-gradient(to right, color-mix(in srgb, var(--fg) 16%, transparent), var(--glow));
+}
+
+.look input[type='range']::-webkit-slider-thumb {
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -5px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.18), 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+
+.look input[type='range']:focus-visible {
+  outline: none;
+}
+
+.look input[type='range']:focus-visible::-webkit-slider-thumb {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.switch {
+  appearance: none;
+  position: relative;
+  flex-shrink: 0;
+  width: 32px;
+  height: 18px;
+  margin: 0;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--fg) 32%, transparent);
+  cursor: pointer;
+  transition: background 120ms;
+}
+
+.switch::before {
+  content: '';
+  position: absolute;
+  left: 2px;
+  top: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 120ms;
+}
+
+.switch:checked {
+  background: var(--focus);
+}
+
+.switch:checked::before {
+  transform: translateX(14px);
+}
+
+.look-row.wide {
+  gap: 6px 12px;
+  padding-bottom: 8px;
+}
+
+.look-row.wide .seg {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  width: 100%;
+}
+
+.look .look-row.wide .seg button {
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  height: 44px;
+  padding: 0;
+}
+
+/* Small pictures of what you get: a branch with commits, in the light it gives. */
+.themes {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  margin-bottom: 4px;
+  padding: 0 0 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.theme {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 4px 6px;
+  border-radius: var(--r);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.theme:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.theme.on {
+  background: var(--raised);
+  color: var(--fg);
+  font-weight: 600;
+  box-shadow: var(--lift-1);
+}
+
+.theme-look {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-evenly;
+  width: 100%;
+  height: 40px;
+  border-radius: 6px;
+  background: radial-gradient(circle at 0 0, color-mix(in oklab, var(--c) var(--light), transparent), transparent 90%) var(--bg);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.theme-look::before {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--c);
+}
+
+.theme-look i {
+  position: relative;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--c);
+  box-shadow: 0 0 0 2px var(--bg);
+}
+
+.theme-look i.plain {
+  width: 8px;
+  height: 8px;
+}
+
+:is(.vscode-high-contrast, .vscode-high-contrast-light) .theme.on {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+/* ---------- Colour of a branch ---------- */
+.hues {
+  display: grid;
+  grid-template-columns: repeat(6, 28px);
+  justify-content: space-between;
+  gap: 4px;
+  padding: 4px 6px 8px;
+}
+
+.hue {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  color: var(--bg);
+}
+
+.hue::before {
+  content: '';
+  grid-area: 1 / 1;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--c);
+}
+
+.hue .icon {
+  grid-area: 1 / 1;
+}
+
+.hue:hover,
+.hue:focus-visible,
+.hue[aria-checked='true'] {
+  outline: 2px solid var(--c);
+  outline-offset: -2px;
+}
+
+/* ---------- Push and pull ---------- */
+.sync {
+  display: inline-flex;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.sync button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: var(--r);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.sync button.some {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.sync button:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.sync button:disabled {
+  cursor: default;
+}
+
+.sync button:disabled:not(.some) {
+  opacity: 0.55;
+}
+
+.sync-word {
+  margin-left: 4px;
+}
+
+/* ---------- What the tests said ---------- */
+.check {
+  --ink: #3fb950;
+}
+
+.check.failed {
+  --ink: #f85149;
+}
+
+.check.running {
+  --ink: #d9a432;
+}
+
+:is(.vscode-light, .vscode-high-contrast-light) .check {
+  --ink: #1a7f37;
+}
+
+:is(.vscode-light, .vscode-high-contrast-light) .check.failed {
+  --ink: #cf222e;
+}
+
+:is(.vscode-light, .vscode-high-contrast-light) .check.running {
+  --ink: #8a5a00;
+}
+
+.check .icon {
+  color: var(--ink);
+}
+
+span.check {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.chip.check:hover:not(:disabled) {
+  outline: 1px solid var(--ink);
+}
+
+.chip.check:disabled {
+  cursor: default;
+}
+
+/* ---------- Stashes ---------- */
+.chip.stash {
+  max-width: 100%;
+  background: none;
+  outline: 1px dashed color-mix(in oklab, var(--fg) 40%, transparent);
+  outline-offset: -1px;
+}
+
+.chip.stash:hover {
+  outline-color: var(--fg);
+}
+
+.stash-when {
+  margin: 0 0 12px;
+  overflow-wrap: anywhere;
+}
+
+.stash-when strong {
+  color: var(--fg);
+}
+
+/* ---------- File history ---------- */
+/* Its room is always there, so nothing moves when it shows. */
+.file-history {
+  opacity: 0;
+}
+
+.files li:hover .file-history,
+.file-history:focus-visible {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .file-history {
+    opacity: 1;
+  }
+}
+
+.file-chip {
+  padding-right: 10px;
+}
+
+.file-chip > .icon {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.file-chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The end of a folder says more than its start. */
+.sr-dir {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  direction: rtl;
+}
+
 /* ---------- Narrow tab, like next to an editor ---------- */
 
 /* The branch list lies over the history. */
@@ -2802,7 +3231,7 @@ canvas.map {
   width: min(300px, 88%);
   padding: 8px 8px 0 0;
   border-radius: 10px 10px 0 0;
-  background: radial-gradient(420px 320px at 0 0, color-mix(in oklab, var(--glow) var(--glow-part), transparent), transparent) var(--frame);
+  background: radial-gradient(420px 320px at 0 0, color-mix(in oklab, var(--glow) calc(var(--glow-most) * var(--glow-level, 0.25)), transparent), transparent) var(--frame);
   box-shadow: 0 0 0 1px var(--border), var(--lift-3);
 }
 
@@ -2919,6 +3348,12 @@ canvas.map {
 
   .app.with-details {
     grid-template-columns: 0 minmax(0, 1fr) min(300px, 50%);
+  }
+}
+
+@media (max-width: 560px) {
+  .sync-word {
+    display: none;
   }
 }
 
