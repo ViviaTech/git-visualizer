@@ -18,6 +18,7 @@ const KEYS: [string, string][] = [
   ['V', 'Next view: list, map, galaxy'],
   ['↑ / ↓ (list)', 'Previous / next commit'],
   ['Page Up / Page Down, Home / End (list)', 'Jump a screen, or to the newest / oldest commit'],
+  ['N', 'Next commit that is new since your last visit'],
   ['B', 'Show or hide the branch list'],
   ['A', 'Show commits by one person'],
   ['Esc', 'Stop comparing, close panels, clear focus and filters'],
@@ -42,6 +43,7 @@ const GALAXY_KEYS: [string, string][] = [
   ['0', 'Show the whole galaxy'],
   ['+  /  −', 'Closer / farther'],
   ['V', 'Next view: list, map, galaxy'],
+  ['N', 'Next commit that is new since your last visit'],
   ['B', 'Show or hide the branch list'],
   ['Esc', 'Stop comparing, close panels, clear focus and filters'],
 ];

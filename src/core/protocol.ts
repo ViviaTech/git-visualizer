@@ -1,11 +1,14 @@
 /** Messages between the extension host and the webview. */
 import type { Preferences, RepoSettings } from './settings';
+import type { News } from './visits';
 import type { AvatarRequest, CommitArea, CommitDetails, CompareResult, GitAction, PullCommits, PullsInfo, RepoPayload } from './types';
 
 export type HostMessage =
   | { type: 'loading' }
   | { type: 'repo'; payload: RepoPayload; keepView: boolean }
   | { type: 'uncommitted'; count: number }
+  /** Commits that arrived since your last visit. */
+  | { type: 'news'; news: News }
   | { type: 'details'; details: CommitDetails }
   | { type: 'compare'; result: CompareResult }
   /** Reading a commit (`key` is its hash) or a comparison ("from..to") didn't work. */
@@ -35,6 +38,8 @@ export type HostMessage =
 export type WebviewMessage =
   | { type: 'ready' }
   | { type: 'refresh' }
+  /** You have seen what's new. */
+  | { type: 'markSeen' }
   | { type: 'details'; hash: string; firstParent?: string }
   /** `from` is the older commit. */
   | { type: 'compare'; from: string; to: string }

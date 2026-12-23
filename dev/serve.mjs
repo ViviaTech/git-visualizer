@@ -20,7 +20,7 @@ const defaultRepo = openRepo(git, process.argv[2] ?? join(here, 'test-repo'), jo
 const coreOut = join(here, '.cache', 'core.cjs');
 await esbuild.build({
   stdin: {
-    contents: `export { isPartialClone, readAreas, readSizes, readSnapshot, readCommitDetails, readCompare, readMe, readRemotes, readStats, runGit } from './src/git/repoReader'; export { PullCommitReader, fetchPulls, pickGitHubRemote, pickPullsRepo } from './src/git/github'; export { AvatarResolver } from './src/git/avatars';`,
+    contents: `export { isPartialClone, readAreas, readSizes, readSnapshot, readCommitDetails, readCompare, readMe, readNewSince, readRemotes, readStats, readTips, runGit } from './src/git/repoReader'; export { PullCommitReader, fetchPulls, pickGitHubRemote, pickPullsRepo } from './src/git/github'; export { AvatarResolver } from './src/git/avatars'; export { arrive, see } from './src/core/visits';`,
     resolveDir: root,
     loader: 'ts',
   },
@@ -73,6 +73,22 @@ createServer(async (req, res) => {
       const me = await core.readMe(git, repo);
       console.log(`graph ${basename(repo)}: ${snap.commits.length} commits in ${Date.now() - t0}ms`);
       return send(res, 200, 'application/json', JSON.stringify({ repoName: basename(repo), snapshot: snap, uncommitted, me }));
+    }
+    if (url.pathname === '/root') return send(res, 200, 'text/plain', defaultRepo);
+    if (url.pathname === '/visit') {
+      // The page keeps the visits; the rules are the extension's own. `days` pretends you were last here that long ago.
+      const { visits, days } = await readBody(req);
+      const now = Math.floor(Date.now() / 1000);
+      const tips = await core.readTips(git, repo);
+      let v = core.arrive(visits ?? null, now);
+      if (days > 0) {
+        const at = now - Math.round(days * 86400);
+        const old = await core.runGit(git, repo, ['rev-list', '--all', `--before=${at}`]);
+        v = { base: { tips: old.split(/\r?\n/).filter(Boolean), at }, last: { tips, at: now } };
+      }
+      v = core.see(v, tips, now);
+      const hashes = await core.readNewSince(git, repo, v.base.tips, tips, Number(url.searchParams.get('max')) || 3000);
+      return send(res, 200, 'application/json', JSON.stringify({ visits: days > 0 ? null : v, news: { since: v.base.at, hashes } }));
     }
     if (url.pathname === '/compare') {
       const d = await core.readCompare(git, repo, url.searchParams.get('from'), url.searchParams.get('to'));

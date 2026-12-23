@@ -2,6 +2,7 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { HostMessage, WebviewMessage } from '../core/protocol';
+import { arrive, see } from '../core/visits';
 import type { API, Repository } from '../git/gitApi';
 import type { PullCommits, PullsInfo } from '../core/types';
 import { AVATAR_HOSTS, AvatarResolver } from '../git/avatars';
@@ -13,11 +14,13 @@ import {
   readCommitDetails,
   readCompare,
   readMe,
+  readNewSince,
   readRefs,
   readRemotes,
   readSizes,
   readSnapshot,
   readStats,
+  readTips,
   refKey,
 } from '../git/repoReader';
 import { runAction } from './actions';
@@ -31,6 +34,7 @@ const PULLS_TTL_MS = 3 * 60 * 1000;
 const avatars = new AvatarResolver();
 const pullCommits = new PullCommitReader();
 
+const seconds = () => Math.floor(Date.now() / 1000);
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const isOn = (setting: 'showPhotos' | 'showPullRequests' | 'showRemoteBranches') =>
   vscode.workspace.getConfiguration('gitGraphMap').get<boolean>(setting, true);
@@ -49,6 +53,13 @@ export class GraphPanel {
   /** The branches, tags and HEAD that are on the map now. */
   private shown: string | null = null;
   private ready = false;
+  /** The tab is in view and VS Code has the focus: you can see what's on it. */
+  private watching: boolean;
+  /** Where all branches and tags are in the history on screen. */
+  private tips: string[] | null = null;
+  /** The repository this visit is about. */
+  private visiting: string | null = null;
+  private newsRun = 0;
   private headBranch: string | null = null;
   private pulls: { key: string; at: number; info: PullsInfo } | null = null;
   private remotes: Promise<{ name: string; url: string }[]> | null = null;
@@ -88,6 +99,7 @@ export class GraphPanel {
       light: vscode.Uri.joinPath(extensionUri, 'media', 'tab-light.svg'),
       dark: vscode.Uri.joinPath(extensionUri, 'media', 'tab-dark.svg'),
     };
+    this.watching = panel.visible && vscode.window.state.focused;
     panel.webview.html = this.html();
     this.updateTitle();
     this.watchRepository();
@@ -95,6 +107,8 @@ export class GraphPanel {
 
     this.disposables.push(
       panel.onDidDispose(() => this.dispose()),
+      panel.onDidChangeViewState(() => this.updateWatching()),
+      vscode.window.onDidChangeWindowState(() => this.updateWatching()),
       panel.webview.onDidReceiveMessage((m: WebviewMessage) => this.onMessage(m)),
       vscode.workspace.onDidChangeConfiguration((e) => {
         if (e.affectsConfiguration('gitGraphMap.maxCommits') || e.affectsConfiguration('gitGraphMap.showRemoteBranches') || e.affectsConfiguration('gitGraphMap.showPullRequests')) {
@@ -108,6 +122,8 @@ export class GraphPanel {
 
   private setRepository(repo: Repository): void {
     if (repo.rootUri.toString() === this.repo.rootUri.toString()) return;
+    this.look();
+    this.tips = null;
     this.repo = repo;
     this.remotes = null;
     this.shown = null;
@@ -154,6 +170,44 @@ export class GraphPanel {
     void this.panel.webview.postMessage(msg);
   }
 
+  /** Coming back after a while starts a new visit. Leaving remembers what you saw. */
+  private updateWatching(): void {
+    const now = this.panel.visible && vscode.window.state.focused;
+    if (now === this.watching) return;
+    if (!now) this.look();
+    this.watching = now;
+    if (!now || !this.tips) return;
+    this.arrive();
+    this.look();
+    void this.postNews();
+  }
+
+  private arrive(): void {
+    const before = this.settings.loadVisits(this.cwd);
+    const visits = arrive(before, seconds());
+    if (visits && visits !== before) void this.settings.saveVisits(this.cwd, visits);
+  }
+
+  /** Remembers what is on screen as seen, if you are looking. */
+  private look(): void {
+    if (!this.tips || !this.watching) return;
+    void this.settings.saveVisits(this.cwd, see(this.settings.loadVisits(this.cwd), this.tips, seconds()));
+  }
+
+  private async postNews(): Promise<void> {
+    const { cwd, tips } = this;
+    const run = ++this.newsRun;
+    const since = this.settings.loadVisits(cwd)?.base;
+    let hashes: string[] = [];
+    try {
+      const maxCommits = vscode.workspace.getConfiguration('gitGraphMap').get<number>('maxCommits', 3000);
+      if (since && tips) hashes = await readNewSince(this.api.git.path, cwd, since.tips, tips, maxCommits);
+    } catch (err) {
+      console.error('[git-graph-map] looking for new commits failed', err);
+    }
+    if (run === this.newsRun && cwd === this.cwd) this.post({ type: 'news', news: { since: since?.at ?? 0, hashes } });
+  }
+
   /** Files with changes that are not committed yet. */
   private uncommitted(): number {
     const s = this.repo.state;
@@ -181,12 +235,13 @@ export class GraphPanel {
     this.post({ type: 'loading' });
     try {
       const cfg = vscode.workspace.getConfiguration('gitGraphMap');
-      const [snap, me] = await Promise.all([
+      const [snap, me, tips] = await Promise.all([
         readSnapshot(this.api.git.path, cwd, {
           maxCommits: cfg.get<number>('maxCommits', 3000),
           includeRemotes: isOn('showRemoteBranches'),
         }),
         readMe(this.api.git.path, cwd),
+        readTips(this.api.git.path, cwd),
       ]);
       // Another repository was opened meanwhile; its own load comes next.
       if (cwd !== this.cwd) return;
@@ -197,6 +252,13 @@ export class GraphPanel {
         payload: { repoName: path.basename(cwd), snapshot: snap, uncommitted: this.uncommitted(), me },
         keepView,
       });
+      this.tips = tips;
+      if (this.visiting !== cwd) {
+        this.visiting = cwd;
+        this.arrive();
+      }
+      this.look();
+      void this.postNews();
       void this.loadPulls(false);
     } catch (err) {
       if (cwd !== this.cwd) return;
@@ -226,6 +288,11 @@ export class GraphPanel {
         this.pulls = null;
         this.remotes = null;
         await this.load(true);
+        break;
+      case 'markSeen':
+        if (!this.tips) break;
+        await this.settings.saveVisits(this.cwd, see(null, this.tips, seconds()));
+        await this.postNews();
         break;
       case 'details':
         try {
@@ -435,6 +502,8 @@ export class GraphPanel {
   }
 
   private dispose(): void {
+    this.look();
+    this.tips = null;
     GraphPanel.current = undefined;
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
     this.repoListener?.dispose();

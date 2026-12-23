@@ -89,6 +89,7 @@ export class GalaxyController {
     uncommitted: 0,
     compare: -1,
     authorMask: null,
+    fresh: null,
     chainMask: null,
     pulls: new Map(),
   };
@@ -258,6 +259,7 @@ export class GalaxyController {
       pulse: focus >= 0 ? focus : d.head >= 0 ? d.commits[d.head].chain : -1,
     };
     this.scene.setGlow(glow, instant);
+    this.scene.setFresh(this.state.fresh, this.state.selected);
   }
 
   private resize(): void {

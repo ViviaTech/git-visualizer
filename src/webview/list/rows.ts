@@ -7,6 +7,8 @@ import type { GraphData } from '../../core/types';
 import { fullDate, plural } from '../ui/format';
 
 interface About {
+  /** It arrived since your last visit. */
+  fresh?: boolean;
   stats: [number, number] | undefined;
   pull: number | undefined;
 }
@@ -16,6 +18,7 @@ export function describeCommit(d: GraphData, i: number, about: About): string {
   const c = d.commits[i];
   const ch = d.chains[c.chain];
   const parts = [c.subject || 'No message', `${c.author}, ${fullDate(c.time)}`];
+  if (about.fresh) parts.splice(1, 0, 'New');
   if (i === d.head) parts.push('HEAD, you are here');
   if (c.parents.length > 1) parts.push('Merge commit');
   if (ch.nameSource !== 'none') parts.push(`On ${ch.name}${ch.merged && !ch.isMain ? ', merged' : ''}`);

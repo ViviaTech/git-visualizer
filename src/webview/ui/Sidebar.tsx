@@ -1,7 +1,7 @@
 /** The branch list: find a branch, fly to it, or hide it from the map. */
 import { useMemo, useState } from 'preact/hooks';
 import type { GraphData } from '../../core/types';
-import { shortTime } from './format';
+import { plural, shortTime } from './format';
 import { Icon } from './icons';
 
 interface Props {
@@ -19,6 +19,8 @@ interface Props {
   onGoToCommit(commit: number): void;
   /** Open pull request number per chain. */
   pulls: Map<number, number>;
+  /** New commits per branch since your last visit. */
+  fresh?: Map<number, number>;
   onContext(chain: number, x: number, y: number): void;
 }
 
@@ -113,6 +115,11 @@ export function Sidebar(p: Props) {
                           <span class="dot" style={{ background: p.colors[i] }} />
                           <span class="name">{ch.name}</span>
                           {p.pulls.has(i) && <span class="pr-tag">#{p.pulls.get(i)}</span>}
+                          {p.fresh?.has(i) && (
+                            <span class="side-new" title={`${plural(p.fresh.get(i)!, 'new commit')} since your last visit`}>
+                              +{p.fresh.get(i)}
+                            </span>
+                          )}
                           <span class="meta">{shortTime(data.commits[ch.tip].time)}</span>
                         </button>
                         {!ch.isHead && (

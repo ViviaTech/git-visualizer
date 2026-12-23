@@ -60,6 +60,7 @@ describe('the list', () => {
   it('says in words what a row shows', () => {
     const at = (subject: string) => data.commits.findIndex((c) => c.subject === subject);
     expect(describeCommit(data, at('d39x'), { stats: [1, 1200], pull: 7 })).toMatch(/^d39x\. Ana, .*\. HEAD, you are here\. On main\. Pull request 7\. 1 line added, 1,200 deleted$/);
+    expect(describeCommit(data, at('b1'), { fresh: true, stats: undefined, pull: undefined })).toMatch(/^b1\. New\. Ana, /);
     expect(describeCommit(data, at('b1'), { stats: undefined, pull: undefined })).toMatch(/On fix\/b, merged$/);
     expect(describeCommit(data, at('m1'), { stats: undefined, pull: undefined })).toMatch(/Merge commit\. On main\. Tag v1$/);
   });

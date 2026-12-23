@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { computeLayout } from '../../core/layout';
 import type { HostMessage } from '../../core/protocol';
 import type { Settings } from '../../core/settings';
+import type { News } from '../../core/visits';
 import type { CommitDetails, CompareResult, GraphData, PullsInfo, RefTarget, RepoPayload } from '../../core/types';
 import { GalaxyController } from '../galaxy/controller';
 import type { Pose } from '../galaxy/flight';
@@ -17,6 +18,7 @@ import { Help } from './Help';
 import { Icon } from './icons';
 import { Legend } from './Legend';
 import { ContextMenu, type MenuItem } from './Menu';
+import { NewsChip, useFresh } from './News';
 import { PeoplePopover, people, personKey } from './People';
 import { PullsPopover, matchPulls, pullTip } from './Pulls';
 import { Search } from './Search';
@@ -57,6 +59,9 @@ export function App() {
   /** Why details or a comparison couldn't be read, by commit hash or "from..to". */
   const [failures, setFailures] = useState<Map<string, string>>(new Map());
   const [pulls, setPulls] = useState<PullsInfo | null>(null);
+  const [news, setNews] = useState<News | null>(null);
+  /** Everything that isn't new is faded. */
+  const [onlyNew, setOnlyNew] = useState(false);
   const [menu, setMenu] = useState<MenuState>(null);
   const [popover, setPopover] = useState<'people' | 'pulls' | null>(null);
   const [fetching, setFetching] = useState<string | null>(null);
@@ -124,18 +129,20 @@ export function App() {
   const personList = useMemo(() => (graph ? people(graph) : []), [graph]);
   const author = settings.author && personList.some((p) => p.key === settings.author) ? settings.author : null;
   const authorPerson = author ? personList.find((p) => p.key === author) : undefined;
+  const fresh = useFresh(graph, news, hidden);
+  const highlight = onlyNew ? fresh : null;
   const masks = useMemo(() => {
-    if (!graph || !author) return { authorMask: null, chainMask: null };
+    if (!graph || (!author && !highlight)) return { authorMask: null, chainMask: null };
     const authorMask = new Uint8Array(graph.commits.length);
     const chainMask = new Uint8Array(graph.chains.length);
     graph.commits.forEach((c, i) => {
-      if (personKey(c.author, c.email) === author) {
+      if ((!author || personKey(c.author, c.email) === author) && (!highlight || highlight.mask[i])) {
         authorMask[i] = 1;
         chainMask[c.chain] = 1;
       }
     });
     return { authorMask, chainMask };
-  }, [graph, author]);
+  }, [graph, author, highlight]);
   const matched = useMemo(() => (graph ? matchPulls(graph, pulls) : new Map()), [graph, pulls]);
   const pullNumbers = useMemo(() => new Map([...matched].map(([chain, pr]) => [chain, pr.number])), [matched]);
 
@@ -222,10 +229,11 @@ export function App() {
     authorMask: masks.authorMask,
     chainMask: masks.chainMask,
     pulls: pullNumbers,
+    fresh: fresh?.mask ?? null,
   });
   useEffect(() => {
     ctrl.current?.setState(mapState());
-  }, [focus, selected, compare, hidden, settings.dimMerged, payload?.uncommitted, masks, pullNumbers]);
+  }, [focus, selected, compare, hidden, settings.dimMerged, payload?.uncommitted, masks, pullNumbers, fresh]);
 
   // --- List view ---------------------------------------------------------------------
   const isList = settings.view === 'list';
@@ -246,6 +254,7 @@ export function App() {
     authorMask: masks.authorMask,
     chainMask: masks.chainMask,
     pulls: pullNumbers,
+    fresh: fresh?.mask ?? null,
     stats,
     avatars,
     personKey,
@@ -279,7 +288,7 @@ export function App() {
   }, [isList]);
   useEffect(() => {
     list.current?.set(listState());
-  }, [graph, model, hidden, focus, selected, compare, settings.dimMerged, payload?.uncommitted, masks, pullNumbers, stats, avatars]);
+  }, [graph, model, hidden, focus, selected, compare, settings.dimMerged, payload?.uncommitted, masks, pullNumbers, fresh, stats, avatars]);
 
   // --- Galaxy view -------------------------------------------------------------------
   const galaxyHost = useRef<HTMLDivElement>(null);
@@ -352,7 +361,7 @@ export function App() {
   }, [hasLegend]);
   useEffect(() => {
     galaxy.current?.setState(mapState());
-  }, [focus, selected, compare, hidden, settings.dimMerged, payload?.uncommitted, masks, pullNumbers]);
+  }, [focus, selected, compare, hidden, settings.dimMerged, payload?.uncommitted, masks, pullNumbers, fresh]);
   // The window with the details floats over the galaxy, which moves it with its star.
   const hasCard = isGalaxy && !galaxyError && selected >= 0 && !!graph?.commits[selected];
   useEffect(() => {
@@ -383,10 +392,17 @@ export function App() {
         setPayload(m.payload);
         setStatus({ kind: 'ready' });
       } else if (m.type === 'uncommitted') setPayload((p) => (p ? { ...p, uncommitted: m.count } : p));
-      else if (m.type === 'details') setDetails((d) => new Map(d).set(m.details.hash, m.details));
+      else if (m.type === 'news') {
+        setNews(m.news);
+        if (!m.news.hashes.length) setOnlyNew(false);
+      } else if (m.type === 'details') setDetails((d) => new Map(d).set(m.details.hash, m.details));
       else if (m.type === 'compare') setCompares((d) => new Map(d).set(`${m.result.from}..${m.result.to}`, m.result));
       else if (m.type === 'failed') setFailures((f) => new Map(f).set(m.key, m.message));
-      else if (m.type === 'repoSettings') setSettings((s) => ({ ...s, ...openRepoSettings(m.root, m.settings) }));
+      else if (m.type === 'repoSettings') {
+        setNews(null);
+        setOnlyNew(false);
+        setSettings((s) => ({ ...s, ...openRepoSettings(m.root, m.settings) }));
+      }
       else if (m.type === 'photosChanged') {
         setAvatars(new Map());
         list.current?.askPhotosAgain();
@@ -446,6 +462,13 @@ export function App() {
   const step = (delta: number) => {
     const next = (isGalaxy ? galaxy.current?.neighbour(selected, -delta) : list.current?.neighbour(selected, delta)) ?? -1;
     if (next >= 0) goToCommit(next);
+  };
+  /** The next new commit further down, starting over at the end. */
+  const nextNew = () => {
+    if (!fresh) return;
+    const next = selected >= 0 ? fresh.list.find((i) => i < selected) : undefined;
+    setFocus(-1);
+    goToCommit(next ?? fresh.list[0]);
   };
   const goHead = () => {
     if (graph && graph.head >= 0) {
@@ -569,6 +592,8 @@ export function App() {
         '0': () => (isList ? list.current?.scrollToTop() : viewer()?.fitAll()),
         v: nextView,
         V: nextView,
+        n: nextNew,
+        N: nextNew,
         h: goHead,
         H: goHead,
         b: toggleSidebar,
@@ -592,6 +617,7 @@ export function App() {
           else if (comparing) setCompare(-1);
           else if (selected >= 0) setSelected(-1);
           else if (focus >= 0) setFocus(-1);
+          else if (highlight) setOnlyNew(false);
           else if (isGalaxy && pullStars.group !== null) pullStars.setGroup(null);
           else update({ author: null });
         },
@@ -817,6 +843,7 @@ export function App() {
             goToCommit(i);
           }}
           pulls={pullNumbers}
+          fresh={fresh?.perChain}
           onContext={(i, x, y) => {
             setPopover(null);
             setMenu({ target: { kind: 'chain', index: i }, x, y });
@@ -855,6 +882,9 @@ export function App() {
               </button>
             </div>
           )}
+          {fresh && graph && (
+            <NewsChip graph={graph} fresh={fresh} only={onlyNew} onOnly={setOnlyNew} onNext={nextNew} onSeen={() => post({ type: 'markSeen' })} />
+          )}
           {authorPerson && (
             <div class="focus-chip">
               <Icon name="people" size={14} />
@@ -875,7 +905,7 @@ export function App() {
             </div>
           )}
         </div>
-        {hover && graph && <Tooltip hover={hover} graph={graph} colors={colors} />}
+        {hover && graph && <Tooltip hover={hover} graph={graph} colors={colors} fresh={fresh?.mask} />}
         {status.kind === 'loading' && !graph && (
           <div class="overlay" role="status">
             <span class="spinner" />
@@ -955,7 +985,7 @@ export function App() {
   );
 }
 
-function Tooltip({ hover, graph, colors }: { hover: Hover; graph: NonNullable<ReturnType<typeof computeLayout>>; colors: string[] }) {
+function Tooltip({ hover, graph, colors, fresh }: { fresh?: Uint8Array; hover: Hover; graph: NonNullable<ReturnType<typeof computeLayout>>; colors: string[] }) {
   let title = '';
   let meta = '';
   let color = '';
@@ -964,7 +994,7 @@ function Tooltip({ hover, graph, colors }: { hover: Hover; graph: NonNullable<Re
     title = c.subject || '(no message)';
     meta = `${c.author} · ${relTime(c.time)}`;
     color = colors[c.chain];
-    meta += ` · ${graph.chains[c.chain].name}`;
+    meta += ` · ${graph.chains[c.chain].name}${fresh?.[hover.index] ? ' · new since your last visit' : ''}`;
   } else if (hover.kind === 'stub') {
     const s = hover.stub;
     const t = graph.commits[s.target];

@@ -56,6 +56,14 @@
     return p.toString();
   };
   const toWebview = (msg) => window.postMessage(msg, '*');
+  async function loadNews(visits, days) {
+    const key = 'gg-visits:' + (params.get('repo') || (await (await fetch('/root')).text()));
+    const r = await fetch('/visit?' + q({}), { method: 'POST', body: JSON.stringify({ visits: visits === undefined ? kept(key).visits : visits, days }) });
+    if (!r.ok) return;
+    const j = await r.json();
+    if (!days) keep(key, { visits: j.visits });
+    toWebview({ type: 'news', news: j.news });
+  }
   async function loadGraph(keepView) {
     toWebview({ type: 'loading' });
     const r = await fetch('/graph?' + q({}));
@@ -63,6 +71,8 @@
     if (!r.ok) toWebview({ type: 'error', message: j.error });
     else {
       toWebview({ type: 'repo', payload: j, keepView });
+      // ?days=7 in the address shows what is new since a week ago.
+      loadNews(undefined, Number(params.get('days')) || 0);
       fetch('/pulls?' + q({})).then((r) => r.json()).then((pulls) => toWebview({ type: 'pulls', pulls }));
     }
   }
@@ -81,6 +91,7 @@
       }
       if (m.type === 'ready') loadGraph(false);
       if (m.type === 'refresh') loadGraph(true);
+      if (m.type === 'markSeen') loadNews(null);
       if (m.type === 'details') {
         const r = await fetch('/details?' + q({ hash: m.hash, parent: m.firstParent ?? '' }));
         const j = await r.json();

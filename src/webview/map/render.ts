@@ -46,6 +46,8 @@ export interface FrameState {
   compare: number;
   /** When filtering by author: 1 for commits that match. */
   authorMask: Uint8Array | null;
+  /** 1 for commits that are new since the last visit. */
+  fresh: Uint8Array | null;
   /** When filtering by author: 1 for chains with a matching commit. */
   chainMask: Uint8Array | null;
   /** Open pull request number for each chain that has one. */
@@ -369,6 +371,25 @@ export function drawFrame(ctx: CanvasRenderingContext2D, W: number, H: number, c
         }
       }
     }
+  }
+
+  // --- New since the last visit: a ring, also when the commits themselves are too small to draw ---
+  if (s.fresh) {
+    const rr = showDots ? r + 3 : 3.5;
+    ctx.globalAlpha = 1;
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = theme.accent;
+    ctx.beginPath();
+    for (let g = gLo; g <= gHi; g++) {
+      for (const i of byGen[g]) {
+        if (!s.fresh[i] || i === s.selected || i === data.head || s.hidden.has(data.commits[i].chain)) continue;
+        const x = sx(X(g));
+        const y = sy(Y(laneOf[i]));
+        ctx.moveTo(x + rr, y);
+        ctx.arc(x, y, rr, 0, Math.PI * 2);
+      }
+    }
+    ctx.stroke();
   }
 
   // --- Uncommitted changes and HEAD -----------------------------------------------

@@ -41,6 +41,8 @@ export interface MapState {
   uncommitted: number;
   compare: number;
   authorMask: Uint8Array | null;
+  /** 1 for commits that are new since the last visit. */
+  fresh: Uint8Array | null;
   chainMask: Uint8Array | null;
   pulls: Map<number, number>;
 }
@@ -63,6 +65,7 @@ export class MapController {
     uncommitted: 0,
     compare: -1,
     authorMask: null,
+    fresh: null,
     chainMask: null,
     pulls: new Map(),
   };

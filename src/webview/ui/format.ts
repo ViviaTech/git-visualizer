@@ -27,6 +27,18 @@ export function shortTime(unix: number): string {
   return `${Math.floor(s / 31536000)}y`;
 }
 
+/** "since yesterday", "since Monday", "since 12 Dec": how you would say it. */
+export function sinceLabel(unix: number, now = Date.now()): string {
+  const then = new Date(unix * 1000);
+  const today = new Date(now);
+  const day = (d: Date) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000;
+  const days = day(today) - day(then);
+  if (days <= 0) return `since ${then.toLocaleTimeString('en', { timeStyle: 'short' })}`;
+  if (days === 1) return 'since yesterday';
+  if (days < 7) return `since ${then.toLocaleDateString('en', { weekday: 'long' })}`;
+  return `since ${then.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: then.getFullYear() === today.getFullYear() ? undefined : 'numeric' })}`;
+}
+
 export function fullDate(unix: number): string {
   return new Date(unix * 1000).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' });
 }

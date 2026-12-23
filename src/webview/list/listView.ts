@@ -49,6 +49,8 @@ export interface ListState {
   dimMerged: boolean;
   uncommitted: number;
   authorMask: Uint8Array | null;
+  /** 1 for commits that are new since the last visit. */
+  fresh: Uint8Array | null;
   chainMask: Uint8Array | null;
   pulls: Map<number, number>;
   stats: Map<string, [number, number]>;
@@ -260,7 +262,7 @@ export class ListView {
   }
 
   private sizeSpacer(): void {
-    const total = HEADER_H + this.rowCount * ROW_H + 12;
+    const total = HEADER_H + this.rowCount * ROW_H + 56;
     this.spacer.style.height = `${Math.max(0, total - this.H)}px`;
   }
 
@@ -329,7 +331,7 @@ export class ListView {
   private writeRows(): void {
     clearTimeout(this.rowsTimer);
     this.rowsTimer = 0;
-    const { data: d, selected, stats, pulls, uncommitted } = this.state;
+    const { data: d, selected, stats, pulls, uncommitted, fresh } = this.state;
     const l = this.layout;
     if (!d || !l) return;
     const top = Math.floor(this.scroller.scrollTop / ROW_H) - this.wip;
@@ -342,7 +344,7 @@ export class ListView {
       const text =
         r < 0
           ? `${uncommitted} uncommitted ${uncommitted === 1 ? 'change' : 'changes'}. Opens Source Control`
-          : describeCommit(d, i, { stats: stats.get(d.commits[i].hash), pull: pulls.get(d.commits[i].chain) });
+          : describeCommit(d, i, { fresh: !!fresh?.[i], stats: stats.get(d.commits[i].hash), pull: pulls.get(d.commits[i].chain) });
       list.push({ row: r + this.wip, text, selected: i !== undefined && i === selected });
     };
     if (at >= 0 && at < first) add(at);
@@ -530,6 +532,12 @@ export class ListView {
       if (fill) {
         ctx.fillStyle = fill;
         ctx.fillRect(0, y, W, ROW_H);
+      }
+      if (i >= 0 && s.fresh?.[i]) {
+        ctx.fillStyle = withAlphaAny(t.accent, t.dark ? 0.08 : 0.05);
+        ctx.fillRect(0, y, W, ROW_H);
+        ctx.fillStyle = t.accent;
+        ctx.fillRect(0, y, 3, ROW_H);
       }
     }
 

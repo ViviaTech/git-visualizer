@@ -11,6 +11,8 @@ const fake = vi.hoisted(() => ({
   closePanel: () => {},
   configChanged: (_: unknown) => {},
   errors: [] as string[],
+  windowState: { focused: true },
+  windowChanged: () => {},
 }));
 vi.mock('vscode', () => {
   const nothing = { dispose() {} };
@@ -27,6 +29,13 @@ vi.mock('vscode', () => {
       },
     },
     window: {
+      get state() {
+        return fake.windowState;
+      },
+      onDidChangeWindowState: (fn: () => void) => {
+        fake.windowChanged = fn;
+        return nothing;
+      },
       showErrorMessage: (text: string) => Promise.resolve(void fake.errors.push(text)),
       createWebviewPanel: () => ({
         webview: {
@@ -41,7 +50,9 @@ vi.mock('vscode', () => {
             fake.html = h;
           },
         },
+        visible: true,
         reveal() {},
+        onDidChangeViewState: () => nothing,
         onDidDispose: (fn: () => void) => {
           fake.closePanel = fn;
           return nothing;
@@ -58,6 +69,9 @@ vi.mock('../src/git/repoReader', async (original) => {
     readRefs: () => Promise.resolve(refs()),
     readSnapshot: () => Promise.resolve({ ...refs(), commits: [], truncated: false, loads: ++git.loads }),
     readMe: () => Promise.resolve(null),
+    readTips: () => Promise.resolve([git.head]),
+    // Every head that wasn't seen counts as one new commit.
+    readNewSince: (_: string, __: string, seen: string[], tips: string[]) => Promise.resolve(tips.filter((t) => !seen.includes(t))),
     readRemotes: () => Promise.resolve([{ name: 'origin', url: 'https://github.com/o/r.git' }]),
     readCommitDetails: (_: string, __: string, hash: string) => (git.fail ? Promise.reject(new Error('bad object')) : Promise.resolve({ hash, message: 'm', files: [] })),
   };
@@ -92,7 +106,7 @@ const savedInPage = () => JSON.parse(/data-settings="([^"]*)"/.exec(fake.html)![
 beforeEach(() => {
   vi.useFakeTimers();
   fake.closePanel();
-  Object.assign(fake, { config: { showPullRequests: false }, posted: [], errors: [] });
+  Object.assign(fake, { config: { showPullRequests: false }, posted: [], errors: [], windowState: { focused: true } });
   Object.assign(git, { head: 'aaaaaaa', loads: 0, fail: false });
   context = { extensionUri: '/ext', globalState: memento(), workspaceState: memento() };
   vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new Error('offline'))));
@@ -203,5 +217,62 @@ describe('GraphPanel', () => {
     expect(got('fetched').slice(1).map((m) => m.ok)).toEqual([false, false]);
     expect(fake.errors).toEqual(['Couldn’t fetch feat/x. no network', 'Couldn’t fetch x:refs/heads/main. Unknown branch']);
     fetchBranch = () => Promise.resolve();
+  });
+
+  it('shows what is new since the last visit, also after a short break, until you mark it as seen', async () => {
+    const HOUR = 3600_000;
+    const news = () => got('news').at(-1)!.news.hashes;
+    const focus = async (focused: boolean) => {
+      fake.windowState = { focused };
+      fake.windowChanged();
+      await settle();
+    };
+    const reopen = async () => {
+      fake.closePanel();
+      open();
+      send({ type: 'ready' });
+      await settle();
+    };
+    await reopen();
+    // The first time, nothing is new.
+    expect(news()).toEqual([]);
+    const left = Math.floor(Date.now() / 1000);
+    await focus(false);
+    vi.advanceTimersByTime(12 * HOUR);
+    // Someone pushed while you were away. It's on the map, but you haven't seen it.
+    git.head = 'bbbbbbb';
+    repoChanged();
+    await settle();
+    await focus(true);
+    expect(got('news').at(-1)!.news).toEqual({ since: left, hashes: ['bbbbbbb'] });
+    // Closing the tab by accident loses nothing.
+    vi.advanceTimersByTime(HOUR);
+    await reopen();
+    expect(news()).toEqual(['bbbbbbb']);
+    // The next day it's old.
+    fake.closePanel();
+    vi.advanceTimersByTime(20 * HOUR);
+    await reopen();
+    expect(news()).toEqual([]);
+    git.head = 'ccccccc';
+    repoChanged();
+    await settle();
+    expect(news()).toEqual(['ccccccc']);
+    send({ type: 'markSeen' });
+    await settle();
+    expect(news()).toEqual([]);
+  });
+
+  it('remembers visits per repository', async () => {
+    open();
+    send({ type: 'ready' });
+    await settle();
+    git.head = 'bbbbbbb';
+    open('/other');
+    await settle();
+    expect(got('news').at(-1)!.news.hashes).toEqual([]);
+    open('/repo');
+    await settle();
+    expect(got('news').at(-1)!.news.hashes).toEqual(['bbbbbbb']);
   });
 });

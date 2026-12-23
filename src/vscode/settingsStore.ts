@@ -5,9 +5,11 @@
  */
 import type * as vscode from 'vscode';
 import type { Preferences, RepoSettings, SavedSettings } from '../core/settings';
+import type { Visits } from '../core/visits';
 
 const PREFS = 'preferences';
 const repoKey = (root: string) => `repo:${root}`;
+const visitsKey = (root: string) => `visits:${root}`;
 
 export class SettingsStore {
   constructor(private readonly context: Pick<vscode.ExtensionContext, 'globalState' | 'workspaceState'>) {}
@@ -26,5 +28,13 @@ export class SettingsStore {
 
   saveRepo(root: string, settings: RepoSettings): Thenable<void> {
     return this.context.workspaceState.update(repoKey(root), settings);
+  }
+
+  loadVisits(root: string): Visits | null {
+    return this.context.workspaceState.get<Visits | null>(visitsKey(root), null);
+  }
+
+  saveVisits(root: string, visits: Visits): Thenable<void> {
+    return this.context.workspaceState.update(visitsKey(root), visits);
   }
 }

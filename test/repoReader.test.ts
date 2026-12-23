@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { isPartialClone, readAreas, readRefs, readSizes, readSnapshot, readStats, refKey, runGit } from '../src/git/repoReader';
+import { isPartialClone, readAreas, readNewSince, readRefs, readSizes, readSnapshot, readStats, readTips, refKey, runGit } from '../src/git/repoReader';
 
 let dir = '';
 const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8' });
@@ -64,5 +64,47 @@ describe('reading a repository', () => {
     expect(tagged).not.toBe(before);
     git('switch', '-q', '-c', 'other');
     expect(await key()).not.toBe(tagged);
+  });
+});
+
+describe('what is new since last time', () => {
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), 'ggm-'));
+    git('init', '-q', '-b', 'main');
+    write('a.txt', '1');
+    commit('One');
+  }, 30000);
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+  const tips = () => readTips('git', dir);
+  const news = async (seen: string[]) => {
+    const hashes = await readNewSince('git', dir, seen, await tips(), 100);
+    return hashes.map((h) => git('log', '-1', '--format=%s', h).trim());
+  };
+
+  it('lists commits on any branch, but not branches and tags on old ones', async () => {
+    const seen = await tips();
+    expect(await news(seen)).toEqual([]);
+    git('branch', 'copy');
+    git('tag', '-a', 'v1', '-m', 'v1');
+    // A tag can also point to a folder, as in Linux.
+    git('tag', 'tree', 'HEAD^{tree}');
+    expect(await news(seen)).toEqual([]);
+    write('a.txt', '2');
+    commit('Two');
+    git('checkout', '-q', '-b', 'other', 'HEAD~1');
+    write('b.txt', '1');
+    commit('Three');
+    expect((await news(seen)).sort()).toEqual(['Three', 'Two']);
+    expect(await news(await tips())).toEqual([]);
+  });
+
+  it('shows a rewritten commit, and nothing when all it knew is gone', async () => {
+    const seen = await tips();
+    git('commit', '-q', '--amend', '-m', 'Three, better');
+    expect(await news(seen)).toEqual(['Three, better']);
+    const gone = 'd'.repeat(40);
+    expect(await news([...seen, gone])).toEqual(['Three, better']);
+    expect(await news([gone])).toEqual([]);
+    expect(await news([])).toEqual([]);
   });
 });

@@ -13,13 +13,13 @@ export interface ReadOptions {
 }
 
 /** `input` is what git reads from stdin. */
-export function runGit(gitPath: string, cwd: string, args: string[], input?: string): Promise<string> {
+export function runGit(gitPath: string, cwd: string, args: string[], input?: string, env?: Record<string, string>): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = execFile(
       gitPath,
       // With this setting on, git adds signature lines that would break the parsing.
       ['-c', 'log.showSignature=false', ...args],
-      { cwd, maxBuffer: 256 * 1024 * 1024, windowsHide: true, encoding: 'utf8' },
+      { cwd, maxBuffer: 256 * 1024 * 1024, windowsHide: true, encoding: 'utf8', env: env && { ...process.env, ...env } },
       (err, stdout, stderr) => {
         if (err) {
           reject(new Error((stderr || err.message).trim()));
@@ -79,6 +79,28 @@ export async function readSnapshot(gitPath: string, cwd: string, opts: ReadOptio
 }
 
 const HASH = /^[0-9a-f]{7,64}$/;
+
+/** The commits that all branches, tags and HEAD point to. In huge repositories, the most recent ones. */
+export async function readTips(gitPath: string, cwd: string): Promise<string[]> {
+  const [head, refs] = await Promise.all([
+    tryGit(gitPath, cwd, ['rev-parse', '--verify', '-q', 'HEAD']),
+    runGit(gitPath, cwd, ['for-each-ref', '--sort=-committerdate', '--count=5000', '--format=%(if)%(*objectname)%(then)%(*objectname)%(else)%(objectname)%(end)', 'refs/heads', 'refs/remotes', 'refs/tags']),
+  ]);
+  return [...new Set([head ?? '', ...refs.split(/\r?\n/)].map((h) => h.trim()).filter((h) => HASH.test(h)))];
+}
+
+/** Commits that `tips` reach and `seen` didn't, newest first. */
+export async function readNewSince(gitPath: string, cwd: string, seen: string[], tips: string[], max: number): Promise<string[]> {
+  if (!seen.length || !tips.length) return [];
+  // In a partial clone, git would try to download commits that are gone.
+  const offline = { GIT_NO_LAZY_FETCH: '1' };
+  // After rewriting history, git throws old commits away in the end. Without any of them there is nothing to compare with.
+  const found = await runGit(gitPath, cwd, ['cat-file', '--batch-check=%(objecttype)'], seen.join('\n') + '\n', offline);
+  if (!/^(commit|tag)\r?$/m.test(found)) return [];
+  const range = [...tips, ...seen.map((h) => `^${h}`)].join('\n') + '\n';
+  const out = await runGit(gitPath, cwd, ['rev-list', '--date-order', '--ignore-missing', `-n${max}`, '--stdin'], range, offline);
+  return out.split(/\r?\n/).filter(Boolean);
+}
 
 /** The first parent of a commit, or undefined for a root commit. */
 export async function firstParentOf(gitPath: string, cwd: string, hash: string): Promise<string | undefined> {
