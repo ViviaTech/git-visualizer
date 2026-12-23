@@ -15,6 +15,7 @@ import { Card, GAP } from './card';
 import { ARRIVE, Flight, type Pose } from './flight';
 import { drawInk, type Projected } from './ink';
 import { reach, type MoonSystem } from './moons';
+import { Replay } from './replay';
 import { GalaxyScene } from './scene';
 
 /** How main looks when its commits are squashed pull requests. */
@@ -105,6 +106,17 @@ export class GalaxyController {
   private work: Rect | null = null;
   private wayBack: Rect | null = null;
   readonly card: Card;
+  /** Plays history from the first commit to now. */
+  readonly replay = new Replay(
+    () => (this.dirty = true),
+    () => this.startFilm(),
+  );
+  /** The camera follows the replay, until you take over. */
+  private film = false;
+  /** For each number of commits: how far out the galaxy reached, and how far along the arm. */
+  private grown = { radius: new Float32Array(0), turn: new Float32Array(0) };
+  /** While part of history doesn't exist yet: the newest commit there is on each branch, or -1. */
+  private tips: Int32Array | null = null;
   /**
    * The star the zoom holds on to. `held` means you chose it by travelling there;
    * otherwise it's the one closest to the mouse, picked again when the mouse moves.
@@ -178,6 +190,9 @@ export class GalaxyController {
     this.hover = -1;
     this.hoverChain = -1;
     this.scene.build(data, this.galaxy, this.colors, pulls);
+    this.measureGrowth(data, this.galaxy);
+    this.film = false;
+    this.replay.load(data);
     this.setLimits();
     const index = held ? data.commits.findIndex((c) => c.hash === held.hash) : -1;
     this.anchor = held && index >= 0 ? { index, held: held.held, x: held.x, y: held.y } : null;
@@ -301,8 +316,86 @@ export class GalaxyController {
   }
 
   private travel(p: Pose): void {
+    this.film = false;
     this.flight.travel(p, performance.now(), this.reducedMotion);
     this.dirty = true;
+  }
+
+  /** Remembers how big the galaxy was at every moment. */
+  private measureGrowth(data: GraphData, galaxy: Galaxy): void {
+    const n = data.commits.length;
+    this.grown = { radius: new Float32Array(n), turn: new Float32Array(n) };
+    let radius = 0;
+    let turn = 0;
+    data.commits.forEach((c, i) => {
+      radius = Math.max(radius, Math.hypot(galaxy.positions[i * 3], galaxy.positions[i * 3 + 2]));
+      turn = Math.max(turn, galaxy.angle(c.gen));
+      this.grown.radius[i] = radius;
+      this.grown.turn[i] = turn;
+    });
+  }
+
+  /** The replay starts at the beginning. Without motion the camera stays where it is. */
+  private startFilm(): void {
+    this.film = !this.reducedMotion;
+    this.anchor = null;
+    this.emitHover(null);
+    // The selected commit is about to disappear.
+    this.cb.onSelect(-1);
+    if (this.film) this.flight.stop();
+  }
+
+  /** Starts close to the black hole and moves back as the galaxy grows. Ends with all of it in view and HEAD in front. Returns true while it moves. */
+  private followFilm(dt: number): boolean {
+    const { count, total } = this.replay;
+    const whole = this.wholeView();
+    const done = Math.min(1, count / Math.max(1, total));
+    const size = Math.min(1, (this.grown.radius[Math.min(total, Math.ceil(count)) - 1] + 45) / this.flight.bounds);
+    const now = this.flight.pose();
+    const ease = 1 - Math.exp(-dt * 1.7);
+    const mix = (a: number, b: number) => a + (b - a) * ease;
+    const yaw = whole.yaw - (1 - done) * 1.5;
+    const turn = Math.atan2(Math.sin(yaw - now.yaw), Math.cos(yaw - now.yaw));
+    this.flight.set({
+      x: mix(now.x, 0),
+      y: mix(now.y, whole.y * size),
+      z: mix(now.z, 0),
+      yaw: now.yaw + turn * ease,
+      pitch: mix(now.pitch, 0.5 + 0.32 * done),
+      dist: Math.exp(mix(Math.log(now.dist), Math.log(whole.dist * size))),
+    });
+    // After the last commit, the camera still glides to its place.
+    const there = !this.replay.playing && Math.abs(turn) < 0.002 && Math.abs(now.dist / (whole.dist * size) - 1) < 0.002;
+    if (there && !this.replay.past) this.film = false;
+    return !there;
+  }
+
+  /** Hands the moment in history to everything that draws. */
+  private applyPast(): void {
+    const { replay, data } = this;
+    const count = Math.min(replay.count, replay.total);
+    // Also at the end, until the last star has flared up.
+    if (!replay.active || !data || (count >= replay.total && replay.birth <= 0.002)) {
+      this.tips = null;
+      this.scene.setPast(null);
+      return;
+    }
+    const at = Math.max(0, count - 1);
+    const i = Math.floor(at);
+    const { turn } = this.grown;
+    const next = turn[Math.min(turn.length - 1, i + 1)];
+    this.scene.setPast({ count, birth: replay.birth, turn: count >= replay.total ? 1e9 : turn[i] + (next - turn[i]) * (at - i) });
+    if (this.tips?.length !== data.chains.length) this.tips = new Int32Array(data.chains.length);
+    this.tips.fill(-1);
+    for (let k = 0; k <= i; k++) this.tips[data.commits[k].chain] = k;
+  }
+
+  /** Whether a commit exists at the moment the replay shows. The black hole is always there. */
+  private exists = (i: number): boolean => !this.replay.past || i <= this.replay.count - 1 || i === this.galaxy!.hole;
+
+  /** Going to something that doesn't exist yet ends the replay. */
+  private reveal(i: number): void {
+    if (!this.exists(i)) this.replay.stop();
   }
 
   fitAll(): void {
@@ -368,6 +461,7 @@ export class GalaxyController {
     const p = this.galaxy?.positions;
     const d = this.data;
     if (!p || !d || i < 0) return;
+    this.reveal(i);
     const goal = this.flight.goal();
     const dist = MathUtils.clamp(goal.dist, ARRIVE * 0.7, ARRIVE);
     const last = this.anchor?.held ? this.anchor.index : -1;
@@ -408,6 +502,7 @@ export class GalaxyController {
   flyToChain(i: number): void {
     const p = this.galaxy?.positions;
     if (!p || !this.data || i < 0) return;
+    this.reveal(this.data.chains[i].tip);
     if (this.data.chains[i].isMain) return this.fitAll();
     const min = new Vector3(Infinity, Infinity, Infinity);
     const max = new Vector3(-Infinity, -Infinity, -Infinity);
@@ -531,6 +626,7 @@ export class GalaxyController {
 
   private noteMove(): void {
     this.dirty = true;
+    this.film = false;
     this.emitHover(null);
     if (this.moved) return;
     this.moved = true;
@@ -684,7 +780,9 @@ export class GalaxyController {
     // Fast in open space, slow among the stars.
     const speed = MathUtils.clamp(this.clearance * 0.9, 45, (this.galaxy?.radius ?? 100) + 60) * (this.boost ? 3 : 1);
     const flying = this.flight.fly(push[0], push[1], push[2], speed, dt);
-    const moving = this.flight.step(now) || flying;
+    const playing = this.replay.step(dt, !this.reducedMotion);
+    const filming = this.film && this.followFilm(dt);
+    const moving = this.flight.step(now) || flying || playing || filming;
     // Clouds, stars and the black hole keep moving, also while you work in another window.
     const alive = !this.reducedMotion && document.visibilityState === 'visible' && now - this.lastFrame >= IDLE_MS - 4;
     if (this.dirty || moving || alive) this.draw(now);
@@ -712,6 +810,7 @@ export class GalaxyController {
     const motion = !this.reducedMotion;
 
     const fading = this.scene.fade(Math.min(dt, 0.05));
+    this.applyPast();
     const warping = this.flight.warping || (this.boost && this.keys.size > 0);
     this.scene.render(now / 1000, this.velocity, motion, warping);
     this.project();
@@ -734,6 +833,7 @@ export class GalaxyController {
       at: this.at,
       state: this.state,
       chainGlow: this.chainGlow,
+      past: this.tips && { tips: this.tips, playing: this.replay.playing, speed: this.replay.speed },
       hover: this.hover,
       hoverChain: this.hoverChain,
       font: this.font,
@@ -749,6 +849,7 @@ export class GalaxyController {
         { x: 0, y: this.H - 38, w: 300, h: 38 },
         ...(this.legend ? [{ x: 0, y: this.legend.offsetTop - 6, w: this.legend.offsetLeft + this.legend.offsetWidth + 8, h: this.legend.offsetHeight + 12 }] : []),
         ...(card.box ? [card.box] : []),
+        ...[this.replay.element].flatMap((el) => (el ? [{ x: el.offsetLeft - 6, y: el.offsetTop - 6, w: el.offsetWidth + 12, h: el.offsetHeight + 12 }] : [])),
       ],
     });
     this.labels = res.labels;
@@ -789,6 +890,12 @@ export class GalaxyController {
       const px = p[i * 3];
       const py = p[i * 3 + 1];
       const pz = p[i * 3 + 2];
+      // What doesn't exist yet can't be seen, named or clicked.
+      if (!this.exists(i)) {
+        depth[i] = 0;
+        this.visibleStars++;
+        continue;
+      }
       const w = m[3] * px + m[7] * py + m[11] * pz + m[15];
       this.clearance = Math.min(this.clearance, Math.hypot(px - cam.position.x, py - cam.position.y, pz - cam.position.z));
       const dist = Math.hypot(px - target.x, py - target.y, pz - target.z);

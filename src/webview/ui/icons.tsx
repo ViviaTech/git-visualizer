@@ -31,6 +31,8 @@ const paths: Record<string, JSX.Element> = {
     </>
   ),
   close: <path d="M4 4l8 8M12 4l-8 8" />,
+  play: <path d="M5 3.2v9.6L12.8 8Z" />,
+  pause: <path d="M5.5 3.5v9M10.5 3.5v9" />,
   eye: (
     <>
       <path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8Z" />

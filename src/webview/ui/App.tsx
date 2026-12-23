@@ -7,6 +7,7 @@ import type { News } from '../../core/visits';
 import type { CommitDetails, CompareResult, GraphData, PullsInfo, RefTarget, RepoPayload } from '../../core/types';
 import { GalaxyController } from '../galaxy/controller';
 import type { Pose } from '../galaxy/flight';
+import type { Replay } from '../galaxy/replay';
 import { ListView } from '../list/listView';
 import { MapController, type ContextTarget, type Hover } from '../map/controller';
 import { buildModel } from '../map/model';
@@ -22,6 +23,7 @@ import { ContextMenu, type MenuItem } from './Menu';
 import { NewsChip, useFresh } from './News';
 import { PeoplePopover, people, personKey } from './People';
 import { PullsPopover, matchPulls, pullTip } from './Pulls';
+import { ReplayBar } from './ReplayBar';
 import { Search } from './Search';
 import { Sidebar } from './Sidebar';
 import { Tooltip } from './Tooltip';
@@ -309,6 +311,7 @@ export function App() {
   const pullStars = usePullStars(graph, isGalaxy, selected, settings.starColor);
   const galaxy = useRef<GalaxyController | null>(null);
   const [galaxyError, setGalaxyError] = useState(false);
+  const [replay, setReplay] = useState<Replay | null>(null);
   /** The details window was dragged away from its star. */
   const [parked, setParked] = useState(false);
   const cardRef = useRef<HTMLDivElement>(null);
@@ -343,10 +346,12 @@ export function App() {
       return;
     }
     galaxy.current = g;
+    setReplay(g.replay);
     return () => {
       galaxyPose.current = g.pose();
       g.dispose();
       galaxy.current = null;
+      setReplay(null);
       setHover(null);
       setParked(false);
     };
@@ -633,6 +638,7 @@ export function App() {
         '?': () => setHelp(true),
         a: () => setPopover('people'),
         A: () => setPopover('people'),
+        ...(isGalaxy && { p: () => replay?.toggle(), P: () => replay?.toggle() }),
         ArrowLeft: () => (isGalaxy ? step(1) : isList ? undefined : arrow('newer', 90, 0)),
         ArrowRight: () => (isGalaxy ? step(-1) : isList ? undefined : arrow('older', -90, 0)),
         ArrowUp: () => (isList || isGalaxy ? step(-1) : arrow('up', 0, 90)),
@@ -649,6 +655,7 @@ export function App() {
           else if (comparing) setCompare(-1);
           else if (selected >= 0) setSelected(-1);
           else if (focus >= 0) setFocus(-1);
+          else if (isGalaxy && replay?.active) replay.stop();
           else if (highlight) setOnlyNew(false);
           else if (isGalaxy && pullStars.group !== null) pullStars.setGroup(null);
           else update({ author: null });
@@ -985,6 +992,7 @@ export function App() {
             </span>
           </div>
         )}
+        {isGalaxy && !galaxyError && replay && graph && graph.commits.length > 2 && <ReplayBar key={graph.repoName} replay={replay} />}
         {hasLegend && <Legend pulls={pullStars} colorBy={settings.starColor} onColorBy={(starColor) => update({ starColor })} panel={legendRef} />}
         {hasCard && (
           <div class="float-card" ref={cardRef}>

@@ -39,6 +39,8 @@ export interface InkFrame {
   state: MapState;
   /** How visible each branch is right now, 0 to 1. */
   chainGlow(i: number): number;
+  /** While history plays: the newest commit there is on each branch (-1 for none), and commits per second. */
+  past: { tips: Int32Array; playing: boolean; speed: number } | null;
   hover: number;
   hoverChain: number;
   font: string;
@@ -192,13 +194,23 @@ export function drawInk(ctx: CanvasRenderingContext2D, f: InkFrame): InkResult {
   // --- Branch names ------------------------------------------------------------------
   // Each branch is named at its newest commit. When that is off screen, the name
   // moves to the closest commit of the branch, so you know what you're flying along.
+  const tipOf = (c: number) => (f.past ? f.past.tips[c] : data.chains[c].tip);
+  /** Back then, a branch that was merged later was still being worked on. */
+  const isLive = (i: number): boolean => {
+    const ch = data.chains[i];
+    if (f.past && f.past.tips[i] < ch.tip) {
+      // While playing, names that would only flash by are left out.
+      return ch.kind !== 'tag' && ch.nameSource !== 'none' && (!f.past.playing || ch.tip - ch.first > f.past.speed * 1.5);
+    }
+    return ch.nameSource === 'ref' && ch.kind !== 'tag' && !ch.merged;
+  };
   const anchor = new Int32Array(data.chains.length).fill(-1);
   const near: number[] = [];
   for (let i = 0; i < data.commits.length; i++) {
     // The black hole has its own label, unless it's the only commit of its branch.
     if (!onScreen(i) || (i === f.hole?.index && data.chains[data.commits[i].chain].size > 1)) continue;
     const c = data.commits[i].chain;
-    const tip = data.chains[c].tip;
+    const tip = tipOf(c);
     if (i === tip || (anchor[c] !== tip && (anchor[c] < 0 || at.depth[i] < at.depth[anchor[c]]))) anchor[c] = i;
     if (at.depth[i] < NEAR_COMMIT) near.push(i);
   }
@@ -209,11 +221,11 @@ export function drawInk(ctx: CanvasRenderingContext2D, f: InkFrame): InkResult {
     if (i === state.focus || i === f.hoverChain) return 9e6;
     if (state.focus >= 0 && !ch.isHead && !ch.isMain) return -1;
     // Every star is on main then, so its name would only hide theirs.
-    if (f.pulls && ch.isMain && a !== ch.tip) return -1;
-    if (a !== ch.tip && at.depth[a] > NEAR_BRANCH / 2) return -1;
+    if (f.pulls && ch.isMain && a !== tipOf(i)) return -1;
+    if (a !== tipOf(i) && at.depth[a] > NEAR_BRANCH / 2) return -1;
     if (ch.isHead) return 8e6;
     if (ch.isMain) return 7e6;
-    const live = ch.nameSource === 'ref' && ch.kind !== 'tag' && !ch.merged;
+    const live = isLive(i);
     if (!live && at.depth[a] > NEAR_BRANCH) return -1;
     if (ch.nameSource === 'none') return -1;
     return (live ? 5e6 : 3e6) - at.depth[a];
@@ -350,7 +362,7 @@ export function drawInk(ctx: CanvasRenderingContext2D, f: InkFrame): InkResult {
     if (!box) continue;
     shown++;
     if (i === state.selected) write(text, box, '#ffffff', 1);
-    else write(text, box, QUIET, Math.min(1, Math.max(0.55, 1.35 - at.depth[i] / NEAR_COMMIT)));
+    else write(text, box, QUIET, Math.min(1, Math.max(0.75, 1.5 - at.depth[i] / NEAR_COMMIT)));
   }
 
   // --- The biggest pull requests, seen from afar -------------------------------------------

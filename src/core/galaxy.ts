@@ -31,6 +31,10 @@ export interface Galaxy {
   armWidth: number;
   /** World units between two turns of the spiral. */
   armGap: number;
+  /** Distance from the centre to where the middle of the arm begins. */
+  inner: number;
+  /** How far around the centre the arm is at a generation, in radians. It keeps counting after a full turn. */
+  angle(gen: number): number;
   /** A point near the arm: `side` goes outwards, `up` goes up. */
   at(gen: number, side: number, up: number): Vec3;
   /** The commit in the centre: the first of main. -1 in an empty repository. */
@@ -140,9 +144,10 @@ export function buildGalaxy(data: GraphData, scatter = false): Galaxy {
     const cb = data.commits[b];
     const span = Math.abs(cb.gen - ca.gen);
     const same = ca.chain === cb.chain;
-    // Enough steps to stay round, however many turns the line makes.
+    // Enough steps to stay round, however many turns the line makes, and to flow through
+    // the commits of a branch instead of making a corner at each.
     const bends = Math.ceil(Math.abs(angleAt(cb.gen) - angleAt(ca.gen)) / 0.08);
-    const steps = Math.min(800, a === hole || b === hole ? Math.max(48, bends) : same ? Math.max(1, bends) : Math.max(8, Math.min(64, 8 + Math.ceil(span / 2)), bends));
+    const steps = Math.min(800, a === hole || b === hole ? Math.max(48, bends) : same ? Math.max(7, bends) : Math.max(8, Math.min(64, 8 + Math.ceil(span / 2)), bends));
     const out: Vec3[] = [];
     for (let k = 0; k <= steps; k++) {
       const t = k / steps;
@@ -157,5 +162,5 @@ export function buildGalaxy(data: GraphData, scatter = false): Galaxy {
 
   const outside = (i: number) => Math.PI / 2 - Math.atan2(positions[i * 3 + 2], positions[i * 3]);
 
-  return { positions, radius, armWidth, armGap, at, hole, outside, path };
+  return { positions, radius, armWidth, armGap, inner, angle: angleAt, at, hole, outside, path };
 }

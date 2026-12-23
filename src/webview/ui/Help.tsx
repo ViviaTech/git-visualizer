@@ -42,6 +42,7 @@ const GALAXY_KEYS: [string, string][] = [
   ['/  or  Ctrl+F', 'Search branches and commits'],
   ['H', 'Travel to HEAD (where you are)'],
   ['0', 'Show the whole galaxy'],
+  ['P', 'Replay history from the first commit; again to pause'],
   ['+  /  −', 'Closer / farther'],
   ['V', 'Next view: list, map, galaxy'],
   ['N', 'Next commit that is new since your last visit'],
@@ -78,10 +79,10 @@ const MAP_GUIDE = (
 const GALAXY_GUIDE = (
   <ul class="guide">
     <li>
-      <strong>Each bright star is a commit.</strong> Merges, tags and branch tips are bigger. The tiny dim specks are only scenery.
+      <strong>Each bright star is a commit.</strong> Up close, a merge is two stars that circle each other, and a tag has a ring. The tiny dim specks are only scenery.
     </li>
     <li>
-      <strong>Time runs outwards along the spiral.</strong> The oldest commits are near the centre, the newest on the rim.
+      <strong>Time runs outwards along the spiral.</strong> The oldest commits are near the centre, the newest on the rim. The gas glows where the most commits were made, and spreads out where many branches ran side by side.
     </li>
     <li>
       <strong>The black hole is the first commit of main</strong>, where everything comes from.
@@ -90,7 +91,10 @@ const GALAXY_GUIDE = (
       <strong>The violet line is the main branch.</strong> Other branches leave it, travel next to it, and come back when they are merged.
     </li>
     <li>
-      <strong>The pulsing ring is HEAD</strong>, where you are. Light flows along its branch, towards newer commits.
+      <strong>The star with a turning beam is HEAD</strong>, where you are. Light flows along its branch, towards newer commits.
+    </li>
+    <li>
+      <strong>Replay history</strong> at the bottom shows how it all grew. Drag along the dates to see the galaxy as it was on a day.
     </li>
   </ul>
 );
@@ -111,7 +115,10 @@ const PULLS_GUIDE = (
       <strong>The moons are its original commits</strong>, from GitHub. They show up when you travel to a star. Click one to open it.
     </li>
     <li>
-      <strong>Time runs outwards along the spiral</strong>, from the black hole (the oldest commit) to the rim. The pulsing ring is HEAD, where you are.
+      <strong>Time runs outwards along the spiral</strong>, from the black hole (the oldest commit) to the rim. The star with a turning beam is HEAD, where you are.
+    </li>
+    <li>
+      <strong>Replay history</strong> at the bottom shows how it all grew. Drag along the dates to see the galaxy as it was on a day.
     </li>
   </ul>
 );

@@ -86,7 +86,7 @@ export class Moons {
 
   constructor(starMaterial: ShaderMaterial) {
     const g = new BufferGeometry();
-    for (const [name, size] of [['position', 3], ['color', 3], ['aSize', 1], ['aGlow', 1], ['aFrom', 1], ['aSeed', 1]] as const) {
+    for (const [name, size] of [['position', 3], ['color', 3], ['aSize', 1], ['aGlow', 1], ['aFrom', 1], ['aSeed', 1], ['aBorn', 1], ['aKind', 1]] as const) {
       g.setAttribute(name, new BufferAttribute(new Float32Array(MAX_MOONS * size), size));
     }
     this.points = new Points(g, starMaterial);

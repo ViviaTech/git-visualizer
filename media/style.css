@@ -1768,7 +1768,7 @@ canvas.map {
 .fly-hint {
   position: absolute;
   left: 50%;
-  bottom: 48px;
+  bottom: 56px;
   transform: translateX(-50%);
   display: flex;
   flex-wrap: wrap;
@@ -1783,6 +1783,136 @@ canvas.map {
   box-shadow: 0 4px 14px var(--shadow);
   font-size: 12px;
   pointer-events: none;
+}
+
+/* Above the replay. */
+.stage.galaxy-mode .toast {
+  bottom: 56px;
+}
+
+/* Plays history: a button at first, a bar with dates once it's open. */
+.replay {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  z-index: 2;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: 0 4px 14px var(--shadow);
+  font-size: 12px;
+  cursor: default;
+}
+
+.replay.open {
+  width: min(680px, calc(100% - 480px));
+  min-width: 440px;
+}
+
+.replay-start {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 12px 0 8px;
+  border-radius: 5px;
+  white-space: nowrap;
+}
+
+.replay-start:hover {
+  background: var(--hover);
+}
+
+.replay-track {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+}
+
+.replay-track svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  fill: var(--muted);
+  opacity: 0.4;
+  pointer-events: none;
+}
+
+.replay-track svg.done {
+  fill: var(--focus);
+  opacity: 1;
+}
+
+/* The line at the moment that shows. */
+.replay-track i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--fg);
+  pointer-events: none;
+}
+
+.replay-track input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: ew-resize;
+}
+
+.replay-track:has(input:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.replay-now {
+  display: flex;
+  flex-direction: column;
+  width: 92px;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.replay-now span {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+@media (max-width: 960px) {
+  .replay.open {
+    bottom: 44px;
+    width: calc(100% - 20px);
+    min-width: 0;
+  }
+
+  /* Next to the text on the left, instead of over it. */
+  .replay:not(.open) {
+    left: auto;
+    right: 10px;
+    transform: none;
+  }
+
+  .stage:has(.replay.open) .legend {
+    bottom: 90px;
+  }
+
+  .stage:has(.replay.open) .fly-hint {
+    bottom: 96px;
+  }
 }
 
 /* The details window: floats next to its star. */
