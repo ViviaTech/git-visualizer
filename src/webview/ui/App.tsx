@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { computeLayout } from '../../core/layout';
 import type { HostMessage } from '../../core/protocol';
-import type { Settings } from '../../core/settings';
+import { DEFAULT_PREFS, type Settings } from '../../core/settings';
 import type { News } from '../../core/visits';
 import type { CommitDetails, CompareResult, GraphData, PullsInfo, RefTarget, RepoPayload } from '../../core/types';
 import { GalaxyController } from '../galaxy/controller';
@@ -76,6 +76,8 @@ export function App() {
   const [drawer, setDrawer] = useState(false);
   /** Where the toolbar's "more" menu hangs. */
   const [more, setMore] = useState<{ x: number; y: number } | null>(null);
+  /** The width of the branch list while you drag its edge. */
+  const [dragWidth, setDragWidth] = useState<number | null>(null);
   const sidebar = narrow ? drawer : settings.sidebar;
   const toggleSidebar = () => (narrow ? setDrawer(!drawer) : update({ sidebar: !settings.sidebar }));
 
@@ -680,7 +682,10 @@ export function App() {
 
   // --- View ---------------------------------------------------------------------------------
   const colors = model?.colors ?? [];
-  const headChain = graph && graph.head >= 0 ? graph.chains[graph.commits[graph.head].chain] : null;
+  const headIndex = graph && graph.head >= 0 ? graph.commits[graph.head].chain : -1;
+  /** The frame glows in the colour of the branch you look at, or else the one you are on. */
+  const glow = colors[focus >= 0 ? focus : headIndex];
+  const sideWidth = dragWidth ?? settings.sideWidth;
   const openCount = model ? model.states.filter((s) => s === 'active' || s === 'quiet').length : 0;
 
   /** Details of the selected commit, or of the comparison. */
@@ -723,7 +728,10 @@ export function App() {
   );
 
   return (
-    <div class={`app ${sidebar && !narrow ? 'with-side' : ''} ${selected >= 0 && graph && !isGalaxy ? 'with-details' : ''}`}>
+    <div
+      class={`app ${sidebar && !narrow ? 'with-side' : ''} ${selected >= 0 && graph && !isGalaxy ? 'with-details' : ''}`}
+      style={{ '--glow': glow ?? 'transparent', '--side-w': `${sideWidth}px` }}
+    >
       <header class="toolbar">
         <button
           class={`icon-btn ${sidebar ? 'on' : ''}`}
@@ -738,16 +746,17 @@ export function App() {
           <span class="repo-name" title={graph?.repoName}>
             {graph?.repoName ?? 'Git Graph'}
           </span>
-          {headChain && (
+          {/* The branch list says the same, with more detail. */}
+          {headIndex >= 0 && !sidebar && (
             <button class="head-chip" onClick={goHead} title="Go to HEAD (H)">
-              <span class="dot" style={{ background: colors[graph!.commits[graph!.head].chain] }} />
+              <span class="dot" style={{ background: colors[headIndex] }} />
               <span class="head-name">{graph!.headBranch ?? 'detached HEAD'}</span>
             </button>
           )}
           {graph && (
             <span class="stats" title={graph.truncated ? 'Only the newest commits are loaded. Raise "gitGraphMap.maxCommits" to load more.' : ''}>
-              {plural(graph.commits.length, 'commit')} · {plural(openCount, 'open branch', 'open branches')}
-              {graph.truncated && ' · newest only'}
+              {plural(graph.commits.length, 'commit')}, {plural(openCount, 'open branch', 'open branches')}
+              {graph.truncated && ' (newest only)'}
             </span>
           )}
         </div>
@@ -868,14 +877,21 @@ export function App() {
       </header>
 
       {narrow && drawer && <div class="drawer-back" onClick={() => setDrawer(false)} />}
-      {sidebar && graph && (
+      {sidebar && graph && model && (
         <Sidebar
           over={narrow}
-          data={graph}
-          colors={colors}
+          model={model}
           focus={focus}
           hidden={hidden}
           folded={settings.folded}
+          uncommitted={payload?.uncommitted ?? 0}
+          avatars={avatars}
+          width={sideWidth}
+          onWidth={(w = DEFAULT_PREFS.sideWidth, done) => {
+            setDragWidth(done ? null : w);
+            if (done) update({ sideWidth: w });
+          }}
+          onOpenChanges={() => post({ type: 'openChanges' })}
           onFocus={(i) => {
             setDrawer(false);
             setSelected(-1);

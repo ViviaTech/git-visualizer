@@ -1,10 +1,26 @@
-:root {
-  --bg: var(--vscode-editor-background, #1e1e1e);
+/* On body as well: VS Code puts the kind of theme there, and what depends on it is worked out again. */
+:root,
+body {
+  /*
+   * Three surfaces: the frame around everything, the stage in it where the history is, and what
+   * floats on top. Each is the theme's own colour with a hint of its link colour, so the greys
+   * aren't lifeless and still belong to the theme. High contrast themes keep theirs as they are.
+   */
+  --tint: var(--vscode-textLink-foreground, #3794ff);
+  --bg: color-mix(in oklab, var(--vscode-editor-background, #1e1e1e) 94%, var(--tint));
+  --frame: color-mix(in oklab, color-mix(in oklab, var(--side-bg) 88%, var(--tint)) 80%, #000);
+  --surface: color-mix(in oklab, var(--vscode-editorWidget-background, #252526) 92%, var(--tint));
+  /* Column titles and dates, on top of the stage. */
+  --bar: color-mix(in oklab, var(--bg) 97%, var(--fg));
+  --line: color-mix(in oklab, var(--bg) 86%, var(--fg));
+  /* Fields and switches are pressed into the frame. */
+  --well: color-mix(in srgb, #000 24%, transparent);
+  --raised: color-mix(in oklab, var(--frame) 86%, var(--fg));
+  --glow-part: 26%;
   --fg: var(--vscode-foreground, #cccccc);
   --muted: var(--vscode-descriptionForeground, #9d9d9d);
-  --border: var(--vscode-widget-border, var(--vscode-panel-border, rgba(128, 128, 128, 0.3)));
+  --border: color-mix(in srgb, var(--fg) 14%, transparent);
   --side-bg: var(--vscode-sideBar-background, var(--vscode-editorWidget-background, #252526));
-  --surface: var(--vscode-editorWidget-background, #252526);
   --hover: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.14));
   --active: var(--vscode-list-activeSelectionBackground, rgba(0, 120, 212, 0.25));
   --active-fg: var(--vscode-list-activeSelectionForeground, var(--fg));
@@ -20,6 +36,54 @@
   --shadow: var(--vscode-widget-shadow, rgba(0, 0, 0, 0.36));
   --mono: var(--vscode-editor-font-family, Consolas, monospace);
   --r: 6px;
+  /* How high something floats. */
+  --lift-1: 0 1px 2px var(--shadow);
+  --lift-2: 0 1px 2px var(--shadow), 0 4px 12px -2px var(--shadow);
+  --lift-3: 0 2px 4px var(--shadow), 0 12px 32px -4px var(--shadow);
+}
+
+body.vscode-light {
+  --bg: var(--vscode-editor-background, #fff);
+  --frame: color-mix(in oklab, var(--side-bg) 94%, var(--tint));
+  --surface: var(--vscode-editorWidget-background, #f8f8f8);
+  --bar: color-mix(in oklab, var(--bg) 98%, var(--fg));
+  --line: color-mix(in oklab, var(--bg) 88%, var(--fg));
+  --well: color-mix(in srgb, var(--fg) 7%, transparent);
+  --raised: var(--bg);
+  --glow-part: 15%;
+  --muted: color-mix(in oklab, var(--vscode-descriptionForeground, #717171) 65%, var(--fg));
+  --shadow: rgba(20, 30, 50, 0.14);
+}
+
+body.vscode-high-contrast,
+body.vscode-high-contrast-light {
+  --bg: var(--vscode-editor-background);
+  --frame: var(--bg);
+  --surface: var(--bg);
+  --bar: var(--bg);
+  --line: var(--vscode-contrastBorder, var(--fg));
+  --border: var(--vscode-contrastBorder, var(--fg));
+  --well: transparent;
+  --raised: var(--bg);
+  --glow-part: 0%;
+}
+
+/* Without tints and shadows, only lines tell things apart. */
+:is(.vscode-high-contrast, .vscode-high-contrast-light) :is(.seg, .search input, .side-filter input, .d-hash, .side-here, .chip) {
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+:is(.vscode-high-contrast, .vscode-high-contrast-light) :is(.icon-btn.on, .seg button.on, .side-row.active, .pop-row.on) {
+  box-shadow: none;
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+/* Registered as a colour, so the frame can fade from one branch's colour to the next. */
+@property --glow {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
 }
 
 * {
@@ -32,7 +96,7 @@ body {
   padding: 0;
   height: 100%;
   overflow: hidden;
-  background: var(--bg);
+  background: var(--frame);
   color: var(--fg);
   font-family: var(--vscode-font-family, system-ui, sans-serif);
   font-size: var(--vscode-font-size, 13px);
@@ -53,8 +117,13 @@ button {
 
 button:focus-visible,
 input:focus-visible {
-  outline: 1px solid var(--focus);
+  outline: 2px solid var(--focus);
   outline-offset: 1px;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--fg) 22%, transparent) transparent;
 }
 
 .icon {
@@ -130,7 +199,8 @@ kbd {
 
 .icon-btn.on {
   color: var(--fg);
-  background: var(--hover);
+  background: var(--raised);
+  box-shadow: var(--lift-1);
 }
 
 .icon-btn.small {
@@ -147,10 +217,13 @@ kbd {
     'top top top'
     'side map details';
   height: 100%;
+  /* One surface behind the toolbar and both sides, lit from the corner by the branch you are on. */
+  background: radial-gradient(520px 420px at 0 0, color-mix(in oklab, var(--glow) var(--glow-part), transparent), transparent) var(--frame);
+  transition: --glow 400ms ease-out;
 }
 
 .app.with-side {
-  grid-template-columns: 250px minmax(0, 1fr) 0;
+  grid-template-columns: var(--side-w) minmax(0, 1fr) 0;
 }
 
 .app.with-details {
@@ -158,7 +231,7 @@ kbd {
 }
 
 .app.with-side.with-details {
-  grid-template-columns: 250px minmax(0, 1fr) 340px;
+  grid-template-columns: var(--side-w) minmax(0, 1fr) 340px;
 }
 
 /* ---------- Toolbar ---------- */
@@ -166,10 +239,9 @@ kbd {
   grid-area: top;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--border);
-  min-height: 44px;
+  gap: 12px;
+  padding: 8px;
+  min-height: 48px;
 }
 
 .repo {
@@ -184,6 +256,7 @@ kbd {
   /* What is left goes to the branch, which shrinks to make room. */
   flex-shrink: 0;
   max-width: calc(100% - 58px);
+  font-size: 14px;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
@@ -196,7 +269,8 @@ kbd {
   gap: 6px;
   padding: 2px 10px;
   border-radius: 999px;
-  border: 1px solid var(--border);
+  background: var(--raised);
+  box-shadow: var(--lift-1);
   font-size: 12px;
   white-space: nowrap;
   max-width: 220px;
@@ -210,7 +284,7 @@ kbd {
 }
 
 .head-chip:hover {
-  background: var(--hover);
+  background: color-mix(in oklab, var(--raised) 92%, var(--fg));
 }
 
 .stats {
@@ -225,9 +299,7 @@ kbd {
 
 .tool-group {
   display: flex;
-  gap: 2px;
-  padding-left: 6px;
-  border-left: 1px solid var(--border);
+  gap: 4px;
 }
 
 /* ---------- Search ---------- */
@@ -248,13 +320,25 @@ kbd {
 
 .search input {
   width: 100%;
-  height: 30px;
+  height: 32px;
   padding: 0 30px 0 30px;
-  border-radius: var(--r);
-  border: 1px solid var(--input-border);
-  background: var(--input-bg);
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: var(--well);
   color: var(--input-fg);
   font: inherit;
+}
+
+.search input:hover,
+.side-filter input:hover {
+  border-color: var(--border);
+}
+
+.search input:focus,
+.side-filter input:focus {
+  border-color: var(--focus);
+  background: var(--bg);
+  outline: none;
 }
 
 .search input::placeholder {
@@ -269,7 +353,7 @@ kbd {
 
 .search-results {
   position: absolute;
-  top: 36px;
+  top: 38px;
   left: 0;
   right: 0;
   z-index: 20;
@@ -279,16 +363,14 @@ kbd {
   background: var(--vscode-quickInput-background, var(--surface));
   border: 1px solid var(--border);
   border-radius: 8px;
-  box-shadow: 0 8px 24px var(--shadow);
+  box-shadow: var(--lift-3);
 }
 
 .sr-head {
-  padding: 6px 8px 2px;
-  font-size: 11px;
+  padding: 8px 8px 4px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--muted);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
 }
 
 .sr-row {
@@ -335,72 +417,182 @@ kbd {
 /* ---------- Sidebar ---------- */
 .sidebar {
   grid-area: side;
+  container: branches / inline-size;
+  position: relative;
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--side-bg);
-  border-right: 1px solid var(--border);
+}
+
+/* Where you are: the one thing in the list that isn't a list. */
+.side-here {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  margin: 0 0 8px 8px;
+  padding: 12px;
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--c) 14%, var(--bg));
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--c) 32%, transparent);
+}
+
+.here-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  text-align: left;
+}
+
+.here-dot {
+  width: 10px;
+  height: 10px;
+  margin: 0 2px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--c);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--c) 30%, transparent);
+}
+
+.here-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 20px;
   overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.here-main:hover .here-name,
+.here-work:hover span {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.here-far {
+  margin: 2px 0 0 22px;
+  font-size: 12px;
+  color: color-mix(in oklab, var(--muted) 70%, var(--fg));
+}
+
+.here-last {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 8px -6px -6px;
+  padding: 6px;
+  border-radius: var(--r);
+  text-align: left;
+}
+
+.here-last:hover {
+  background: color-mix(in oklab, var(--c) 14%, transparent);
+}
+
+.here-commit {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.here-subject,
+.here-who {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.here-who {
+  font-size: 12px;
+  color: color-mix(in oklab, var(--muted) 70%, var(--fg));
+}
+
+.here-work {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px dashed color-mix(in oklab, var(--c) 50%, transparent);
+  font-size: 12px;
+  text-align: left;
 }
 
 .side-filter {
   position: relative;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
-  padding: 8px;
+  margin: 0 0 4px 8px;
 }
 
-.side-filter .icon {
+.side-filter > .icon {
   position: absolute;
-  left: 17px;
+  left: 9px;
   color: var(--muted);
+  pointer-events: none;
+}
+
+.side-filter > .icon-btn {
+  position: absolute;
+  right: 4px;
 }
 
 .side-filter input {
   width: 100%;
-  height: 26px;
-  padding: 0 8px 0 28px;
-  border-radius: var(--r);
-  border: 1px solid var(--input-border);
-  background: var(--input-bg);
+  height: 30px;
+  padding: 0 28px 0 30px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: var(--well);
   color: var(--input-fg);
   font: inherit;
-  font-size: 12px;
+}
+
+.side-filter input::placeholder {
+  color: var(--vscode-input-placeholderForeground, var(--muted));
 }
 
 .side-scroll {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 0 4px 12px;
+  scrollbar-gutter: stable;
+  padding: 0 0 16px 8px;
 }
 
 .side-section ul {
   list-style: none;
-  margin: 0 0 6px;
+  margin: 0 0 8px;
   padding: 0;
 }
 
 .side-head {
   display: flex;
   align-items: center;
-  padding: 6px 4px 2px;
+  height: 30px;
+  padding-right: 4px;
 }
 
 .side-title {
   flex: 1;
   display: flex;
   align-items: center;
-  gap: 4px;
-  font-size: 11px;
+  gap: 6px;
+  height: 100%;
+  font-size: 12px;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--muted);
   text-align: left;
 }
 
+/* Right above main's line, which runs down from it. */
 .chev {
   display: inline-flex;
+  color: var(--muted);
   transition: transform 120ms;
 }
 
@@ -409,21 +601,26 @@ kbd {
 }
 
 .count {
-  margin-left: 4px;
-  padding: 0 6px;
-  border-radius: 8px;
-  background: var(--vscode-badge-background, var(--hover));
-  color: var(--vscode-badge-foreground, var(--fg));
-  font-size: 10px;
-  line-height: 16px;
-  font-weight: 600;
-  letter-spacing: 0;
+  font-weight: 400;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.side-head .icon-btn:not(.stay) {
+  opacity: 0;
+}
+
+.side-head:hover .icon-btn,
+.side-head .icon-btn:focus-visible {
+  opacity: 1;
 }
 
 .side-row {
+  position: relative;
   display: flex;
   align-items: center;
-  border-radius: 5px;
+  height: 30px;
+  border-radius: var(--r);
 }
 
 .side-row:hover {
@@ -431,33 +628,50 @@ kbd {
 }
 
 .side-row.active {
-  background: var(--active);
-  color: var(--active-fg);
-}
-
-.side-row.hidden .name,
-.side-row.hidden .dot {
-  opacity: 0.4;
-}
-
-.side-row .eye {
-  visibility: hidden;
-}
-
-.side-row:hover .eye,
-.side-row.hidden .eye,
-.side-row .eye:focus-visible {
-  visibility: visible;
+  background: color-mix(in oklab, var(--c) 22%, transparent);
 }
 
 .side-main {
   flex: 1;
   min-width: 0;
+  height: 100%;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 4px 6px 4px 10px;
+  gap: 6px;
+  padding-right: 6px;
+  border-radius: var(--r);
   text-align: left;
+}
+
+/* The branches grow out of main's line, like on the map. */
+.rail {
+  flex-shrink: 0;
+  fill: none;
+  stroke-width: 2;
+}
+
+.trunk {
+  stroke: color-mix(in oklab, var(--trunk, var(--muted)) 55%, var(--frame));
+}
+
+.twig {
+  stroke: color-mix(in oklab, var(--c) 60%, var(--frame));
+}
+
+.node {
+  fill: var(--c);
+  stroke: none;
+}
+
+/* An open circle is a merge, on the map too. */
+.side-row.done .node {
+  fill: var(--frame);
+  stroke: color-mix(in oklab, var(--c) 60%, var(--muted));
+  stroke-width: 1.75;
+}
+
+.side-row.done .twig {
+  stroke: color-mix(in oklab, var(--c) 30%, var(--frame));
 }
 
 .side-main .name {
@@ -468,20 +682,166 @@ kbd {
   white-space: nowrap;
 }
 
-.side-main .meta {
-  font-size: 11px;
+.folder {
   color: var(--muted);
 }
 
-.tag-icon {
+.side-row.active .name {
+  font-weight: 600;
+}
+
+.side-row.active .folder {
+  color: inherit;
+}
+
+.side-row.hidden .name,
+.side-row.hidden .rail {
+  opacity: 0.5;
+}
+
+/* Behind main on the left of the middle, ahead of it on the right. */
+.far {
+  position: relative;
+  flex-shrink: 0;
+  width: 44px;
+  height: 4px;
+}
+
+.far::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: -3px;
+  bottom: -3px;
+  width: 1px;
+  background: color-mix(in srgb, var(--fg) 30%, transparent);
+}
+
+.far i,
+.far b {
+  position: absolute;
+  top: 0;
+  height: 100%;
+}
+
+.far i {
+  right: calc(50% + 1px);
+  border-radius: 2px 0 0 2px;
+  background: color-mix(in srgb, var(--fg) 26%, transparent);
+}
+
+.far b {
+  left: calc(50% + 1px);
+  border-radius: 0 2px 2px 0;
+  background: var(--c);
+}
+
+/* In a narrow list the names need the room. */
+@container branches (max-width: 255px) {
+  .far {
+    display: none;
+  }
+}
+
+.side-new,
+.side-main .meta {
+  flex-shrink: 0;
+  font-size: 11px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.side-new {
+  width: 26px;
+  font-weight: 600;
+  color: var(--link);
+}
+
+.side-main .meta {
+  width: 24px;
   color: var(--muted);
+}
+
+/* The buttons take the place of the numbers, so nothing moves. */
+.side-acts {
+  position: absolute;
+  right: 4px;
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+}
+
+.side-row:hover .side-acts,
+.side-row:focus-within .side-acts,
+.side-row.hidden .side-acts {
+  opacity: 1;
+}
+
+.side-row.hidden:not(:hover, :focus-within) .side-acts > :last-child {
+  visibility: hidden;
+}
+
+.side-row:has(.side-acts):is(:hover, :focus-within, .hidden) :is(.meta, .side-new) {
+  visibility: hidden;
+}
+
+.sidebar:not(.has-new) .side-row:is(:hover, :focus-within, .hidden) .far {
+  visibility: hidden;
+}
+
+.tag-icon {
+  width: 24px;
+  padding-left: 1px;
+  flex-shrink: 0;
+  color: var(--c);
   display: inline-flex;
 }
 
 .side-empty {
-  padding: 8px 12px;
+  padding: 8px 4px;
   color: var(--muted);
-  font-size: 12px;
+}
+
+.side-empty p {
+  margin: 0 0 8px;
+  overflow-wrap: anywhere;
+}
+
+/* Lies in the gap between the list and the stage. */
+.side-grip {
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  right: -8px;
+  bottom: 8px;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.side-grip::after {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 50%;
+  width: 2px;
+  height: 32px;
+  margin-top: -16px;
+  border-radius: 1px;
+  background: color-mix(in srgb, var(--fg) 26%, transparent);
+  transition: height 120ms, margin 120ms;
+}
+
+.side-grip:hover::after,
+.side-grip:active::after,
+.side-grip:focus-visible::after {
+  height: 96px;
+  margin-top: -48px;
+  background: var(--focus);
+}
+
+.side-grip:focus-visible {
+  outline: none;
 }
 
 /* ---------- Map ---------- */
@@ -490,6 +850,10 @@ kbd {
   position: relative;
   min-width: 0;
   min-height: 0;
+  margin: 0 8px 8px;
+  border-radius: 10px;
+  background: var(--bg);
+  box-shadow: 0 0 0 1px var(--border), var(--lift-2);
   overflow: hidden;
   cursor: grab;
   touch-action: none;
@@ -546,7 +910,7 @@ canvas.map {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 8px;
-  box-shadow: 0 2px 8px var(--shadow);
+  box-shadow: var(--lift-2);
 }
 
 .zoom-chip {
@@ -573,7 +937,7 @@ canvas.map {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 8px;
-  box-shadow: 0 2px 8px var(--shadow);
+  box-shadow: var(--lift-2);
   font-size: 12px;
   cursor: default;
 }
@@ -634,7 +998,7 @@ canvas.map {
   border: 1px solid var(--border);
   border-radius: 8px;
   cursor: pointer;
-  box-shadow: 0 2px 8px var(--shadow);
+  box-shadow: var(--lift-2);
 }
 
 .stage-chips {
@@ -646,10 +1010,12 @@ canvas.map {
   flex-direction: column;
   align-items: center;
   gap: 6px;
+  max-width: calc(100% - 16px);
   pointer-events: none;
 }
 
 .focus-chip {
+  max-width: 100%;
   pointer-events: auto;
   display: flex;
   align-items: center;
@@ -658,7 +1024,7 @@ canvas.map {
   border-radius: 999px;
   background: var(--surface);
   border: 1px solid var(--border);
-  box-shadow: 0 4px 14px var(--shadow);
+  box-shadow: var(--lift-2);
   font-size: 12px;
   white-space: nowrap;
 }
@@ -680,10 +1046,12 @@ canvas.map {
   margin-left: -4px;
 }
 
-.side-new {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--link);
+/* The first to give way when there is little room. */
+.news-who {
+  flex: 0 999 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tip {
@@ -695,7 +1063,7 @@ canvas.map {
   background: var(--vscode-editorHoverWidget-background, var(--surface));
   border: 1px solid var(--vscode-editorHoverWidget-border, var(--border));
   border-radius: var(--r);
-  box-shadow: 0 4px 14px var(--shadow);
+  box-shadow: var(--lift-2);
   font-size: 12px;
   pointer-events: none;
   z-index: 10;
@@ -795,7 +1163,7 @@ canvas.map {
   border-radius: 999px;
   background: var(--surface);
   border: 1px solid var(--border);
-  box-shadow: 0 4px 14px var(--shadow);
+  box-shadow: var(--lift-2);
   font-size: 12px;
   animation: rise 160ms ease-out;
 }
@@ -813,8 +1181,6 @@ canvas.map {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--side-bg);
-  border-left: 1px solid var(--border);
   animation: slide 160ms ease-out;
 }
 
@@ -829,28 +1195,38 @@ canvas.map {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 8px 8px 0 16px;
+  padding: 0 8px 0 12px;
 }
 
 .d-kicker {
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
   color: var(--muted);
+}
+
+/* Which branch it is on, before you read anything. */
+.d-kicker::before {
+  content: '';
+  width: 16px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--c, var(--focus));
 }
 
 .d-scroll {
   flex: 1;
   overflow-y: auto;
-  padding: 4px 16px 20px;
+  padding: 4px 16px 24px 12px;
 }
 
 .d-title {
-  margin: 4px 0 14px;
-  font-size: 15px;
+  margin: 8px 0 16px;
+  font-size: 18px;
   font-weight: 600;
-  line-height: 1.4;
+  line-height: 1.3;
+  text-wrap: pretty;
   overflow-wrap: anywhere;
 }
 
@@ -871,12 +1247,21 @@ canvas.map {
   font-size: 12px;
   font-weight: 700;
   flex-shrink: 0;
+  overflow: hidden;
+  background: hsl(var(--h, 214) 45% 45% / 0.28);
+  color: hsl(var(--h, 214) 65% 74%);
+}
+
+.vscode-light .avatar,
+.vscode-high-contrast-light .avatar {
+  background: hsl(var(--h, 214) 60% 45% / 0.18);
+  color: hsl(var(--h, 214) 70% 26%);
 }
 
 .avatar img {
   width: 100%;
   height: 100%;
-  border-radius: 50%;
+  object-fit: cover;
 }
 
 .d-name {
@@ -903,7 +1288,7 @@ canvas.map {
   line-height: 20px;
   padding: 0 8px;
   border-radius: 6px;
-  background: var(--hover);
+  background: var(--raised);
 }
 
 .chip.branch:hover {
@@ -912,8 +1297,8 @@ canvas.map {
 
 .chip.here {
   background: none;
-  border: 1px solid var(--focus);
-  color: var(--focus);
+  box-shadow: inset 0 0 0 1px var(--link);
+  color: var(--link);
 }
 
 .chip.ref {
@@ -927,8 +1312,7 @@ canvas.map {
   margin-bottom: 12px;
   padding: 4px 4px 4px 10px;
   border-radius: var(--r);
-  background: var(--bg);
-  border: 1px solid var(--border);
+  background: var(--well);
 }
 
 .d-hash code {
@@ -961,13 +1345,10 @@ canvas.map {
 .d-files-head {
   display: flex;
   justify-content: space-between;
-  padding: 8px 0 6px;
+  padding: 12px 0 8px;
   border-top: 1px solid var(--border);
-  font-size: 11px;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .add {
@@ -1024,6 +1405,18 @@ canvas.map {
   white-space: nowrap;
   direction: rtl;
   text-align: left;
+}
+
+.fstat {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fnum {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .fstat .bar {
@@ -1091,7 +1484,7 @@ canvas.map {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
-  box-shadow: 0 12px 40px var(--shadow);
+  box-shadow: var(--lift-3);
 }
 
 .modal header {
@@ -1206,7 +1599,7 @@ canvas.map {
   color: var(--vscode-menu-foreground, var(--fg));
   border: 1px solid var(--vscode-menu-border, var(--border));
   border-radius: 8px;
-  box-shadow: 0 8px 24px var(--shadow);
+  box-shadow: var(--lift-3);
   animation: pop 110ms ease-out;
 }
 
@@ -1292,7 +1685,7 @@ canvas.map {
   background: var(--vscode-quickInput-background, var(--surface));
   border: 1px solid var(--border);
   border-radius: 8px;
-  box-shadow: 0 8px 24px var(--shadow);
+  box-shadow: var(--lift-3);
   animation: pop 110ms ease-out;
 }
 
@@ -1542,10 +1935,7 @@ canvas.map {
 }
 
 .cmp-role {
-  font-size: 10.5px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  font-size: 11.5px;
   color: var(--muted);
 }
 
@@ -1628,32 +2018,33 @@ canvas.map {
 /* ---------- List view ---------- */
 .seg {
   display: inline-flex;
-  border: 1px solid var(--border);
-  border-radius: var(--r);
-  overflow: hidden;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--well);
   flex-shrink: 0;
 }
 
 .seg button {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 10px;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 6px;
   font-size: 12px;
   color: var(--muted);
 }
 
-.seg button + button {
-  border-left: 1px solid var(--border);
-}
-
 .seg button:hover {
-  background: var(--hover);
+  color: var(--fg);
 }
 
 .seg button.on {
-  background: var(--active);
-  color: var(--active-fg);
+  background: var(--raised);
+  color: var(--fg);
+  font-weight: 600;
+  box-shadow: var(--lift-1);
 }
 
 .list-host {
@@ -1825,7 +2216,7 @@ canvas.map {
   border-radius: 8px;
   background: var(--surface);
   border: 1px solid var(--border);
-  box-shadow: 0 4px 14px var(--shadow);
+  box-shadow: var(--lift-2);
   font-size: 12px;
   pointer-events: none;
 }
@@ -1849,7 +2240,7 @@ canvas.map {
   border-radius: 8px;
   background: var(--surface);
   border: 1px solid var(--border);
-  box-shadow: 0 4px 14px var(--shadow);
+  box-shadow: var(--lift-2);
   font-size: 12px;
   cursor: default;
 }
@@ -1971,7 +2362,7 @@ canvas.map {
   max-height: min(460px, calc(100% - 24px));
   display: flex;
   border-radius: 10px;
-  background: var(--side-bg);
+  background: var(--frame);
   border: 1px solid var(--border);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
   cursor: default;
@@ -1996,6 +2387,7 @@ canvas.map {
 }
 
 .float-card .d-top {
+  padding-top: 8px;
   cursor: grab;
   user-select: none;
   touch-action: none;
@@ -2028,7 +2420,7 @@ canvas.map {
   border-radius: 8px;
   background: var(--surface);
   border: 1px solid var(--border);
-  box-shadow: 0 4px 14px var(--shadow);
+  box-shadow: var(--lift-2);
   font-size: 12px;
 }
 
@@ -2045,7 +2437,8 @@ canvas.map {
 }
 
 .legend .seg button {
-  padding: 2px 8px;
+  height: 22px;
+  padding: 0 8px;
 }
 
 .legend ul {
@@ -2156,8 +2549,11 @@ canvas.map {
 .sidebar.drawer {
   grid-area: map;
   z-index: 20;
-  width: min(280px, 85%);
-  box-shadow: 8px 0 24px var(--shadow);
+  width: min(300px, 88%);
+  padding: 8px 8px 0 0;
+  border-radius: 10px 10px 0 0;
+  background: radial-gradient(420px 320px at 0 0, color-mix(in oklab, var(--glow) var(--glow-part), transparent), transparent) var(--frame);
+  box-shadow: 0 0 0 1px var(--border), var(--lift-3);
 }
 
 .drawer-back {
@@ -2170,6 +2566,11 @@ canvas.map {
   .stats {
     display: none;
   }
+
+  /* The history needs the room more than what is next to it. */
+  .app.with-side.with-details {
+    grid-template-columns: min(var(--side-w), 25%) minmax(0, 1fr) 31%;
+  }
 }
 
 @media (max-width: 760px) {
@@ -2177,9 +2578,9 @@ canvas.map {
     gap: 6px;
   }
 
-  .tool-group {
-    border-left: none;
-    padding-left: 0;
+  .stage {
+    margin: 0;
+    border-radius: 10px 10px 0 0;
   }
 
   .search-kbd,
@@ -2231,7 +2632,7 @@ canvas.map {
     height: auto;
     padding: 0 10px;
     border-radius: 0;
-    background: var(--bg);
+    background: var(--frame);
   }
 
   .search:focus-within > .icon {
@@ -2239,7 +2640,7 @@ canvas.map {
   }
 
   .search:focus-within input {
-    height: 30px;
+    height: 32px;
     padding: 0 10px 0 30px;
     opacity: 1;
     cursor: text;
@@ -2289,7 +2690,10 @@ canvas.map {
   }
 
   .app.with-details .details {
-    border-left: none;
-    border-top: 1px solid var(--border);
+    padding-top: 8px;
+  }
+
+  .app.with-details .stage {
+    border-radius: 10px;
   }
 }

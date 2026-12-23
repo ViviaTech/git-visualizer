@@ -1,8 +1,9 @@
 /** The panel on the right that shows one commit: message, people, files. */
 import { pullTitle } from '../../core/pullStars';
 import type { CommitDetails, FileChange, GraphData, PullCommits } from '../../core/types';
-import { avatarHue, fullDate, initials, plural, relTime } from './format';
+import { fullDate, plural, relTime } from './format';
 import { Icon } from './icons';
+import { Avatar } from './People';
 import { post } from './vscode';
 
 interface Props {
@@ -42,13 +43,12 @@ export function Details({ data, colors, index, details, error, onRetry, onClose,
   const refs = data.refs.filter((r) => r.commit === index && !(r.name === ch.name && ch.tip === index));
   const body = details ? details.message.split('\n').slice(1).join('\n').trim() : '';
   const firstParent = c.parents.length ? data.commits[c.parents[0]].hash : undefined;
-  const hue = avatarHue(c.email || c.author);
   const files = details?.files ?? [];
   const added = files.reduce((n, f) => n + (f.added ?? 0), 0);
   const deleted = files.reduce((n, f) => n + (f.deleted ?? 0), 0);
 
   return (
-    <aside class="details" aria-label="Commit details">
+    <aside class="details" aria-label="Commit details" style={{ '--c': colors[c.chain] }}>
       <header class="d-top">
         <span class="d-kicker">{squashed ? `Pull request #${squashed.number}` : c.parents.length > 1 ? 'Merge commit' : 'Commit'}</span>
         <button class="icon-btn" onClick={onClose} title="Close (Esc)" aria-label="Close details">
@@ -58,13 +58,11 @@ export function Details({ data, colors, index, details, error, onRetry, onClose,
       <div class="d-scroll">
         <h2 class="d-title">{(squashed ? pullTitle(c.subject) : c.subject) || '(no message)'}</h2>
         <div class="d-person">
-          <span class="avatar" style={{ background: `hsl(${hue} 55% 45% / .22)`, color: `hsl(${hue} 60% 62%)` }}>
-            {photo ? <img src={photo} alt="" referrerpolicy="no-referrer" /> : initials(c.author)}
-          </span>
+          <Avatar name={c.author} email={c.email} photo={photo} big />
           <div>
             <div class="d-name">{c.author}</div>
             <div class="d-when" title={fullDate(c.time)}>
-              {relTime(c.time)} · {fullDate(c.time)}
+              {relTime(c.time)}, {fullDate(c.time)}
             </div>
           </div>
         </div>
@@ -74,7 +72,7 @@ export function Details({ data, colors, index, details, error, onRetry, onClose,
             <span class="dot" style={{ background: colors[c.chain] }} />
             {ch.name}
           </button>
-          {index === data.head && <span class="chip here">HEAD · you are here</span>}
+          {index === data.head && <span class="chip here">HEAD, you are here</span>}
           {pull && (
             <button class="chip pr" title={`Open pull request on GitHub: ${pull.title}`} onClick={() => post({ type: 'openUrl', url: pull.url })}>
               <Icon name="pr" size={12} />#{pull.number}
@@ -232,6 +230,7 @@ export function FileList({ files, error, onRetry, onOpen }: FileListProps) {
                   <span class="muted small">binary</span>
                 ) : (
                   <span class="fstat" title={`+${a} −${d}`}>
+                    <span class="fnum">{(a + d).toLocaleString('en')}</span>
                     <span class="bar">
                       <span class="bar-add" style={{ width: `${(a / maxChange) * 100}%` }} />
                       <span class="bar-del" style={{ width: `${(d / maxChange) * 100}%` }} />

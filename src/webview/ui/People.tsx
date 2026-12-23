@@ -106,11 +106,12 @@ export function PeoplePopover({ list, me, author, onPick, onClose }: Props) {
   );
 }
 
-export function Avatar({ name, email }: { name: string; email: string }) {
-  const hue = avatarHue(email || name);
+/** Someone's photo when it is known, or else their initials. */
+export function Avatar({ name, email, photo, big }: { name: string; email: string; photo?: string | null; big?: boolean }) {
+  const [broken, setBroken] = useState('');
   return (
-    <span class="avatar small" style={{ background: `hsl(${hue} 55% 45% / .22)`, color: `hsl(${hue} 60% 62%)` }}>
-      {initials(name)}
+    <span class={`avatar ${big ? '' : 'small'}`} style={{ '--h': avatarHue(email || name) }}>
+      {photo && photo !== broken ? <img src={photo} alt="" referrerpolicy="no-referrer" onError={() => setBroken(photo)} /> : initials(name)}
     </span>
   );
 }

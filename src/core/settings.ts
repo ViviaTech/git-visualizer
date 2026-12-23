@@ -5,6 +5,8 @@ export interface Preferences {
   shorten: boolean;
   dimMerged: boolean;
   sidebar: boolean;
+  /** Width of the branch list, in pixels. */
+  sideWidth: number;
   /** Sidebar sections that are folded. */
   folded: string[];
   /** Which view shows: the list (one commit per row), the flat map or the 3D galaxy. */
@@ -39,7 +41,8 @@ export const DEFAULT_PREFS: Preferences = {
   shorten: true,
   dimMerged: true,
   sidebar: true,
-  folded: ['merged', 'tags'],
+  sideWidth: 288,
+  folded: ['done', 'merged', 'tags'],
   view: 'list',
   galaxyKnown: false,
   mapOff: [],

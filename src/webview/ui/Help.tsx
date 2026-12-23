@@ -38,6 +38,7 @@ const LIST_KEYS: [string, string][] = [
   ['V', 'Next view: list, map, galaxy'],
   ['N', 'Next commit that is new since your last visit'],
   ['B', 'Show or hide the branch list'],
+  ['Drag the edge of the branch list', 'Make it wider or narrower; double-click to reset'],
   ['A', 'Show commits by one person'],
   ['Esc', 'Stop comparing, close panels, clear focus and filters'],
 ];
@@ -84,6 +85,9 @@ const LIST_GUIDE = (
     <li>
       <strong>The bar is how much changed</strong>: green for lines added, red for lines deleted.
     </li>
+    <li>
+      <strong>The bar in the branch list is how far a branch is from main</strong>: behind it on the left, ahead of it on the right. An open circle there is a branch that was merged.
+    </li>
   </ul>
 );
 
@@ -97,6 +101,9 @@ const MAP_GUIDE = (
     </li>
     <li>
       <strong>The face at the end of a branch</strong> is whoever made its last commit. <strong>4 ahead, 31 behind</strong> means it has 4 commits that main doesn’t, and misses 31 that main has.
+    </li>
+    <li>
+      <strong>In the branch list,</strong> the small bar next to a name says the same: behind main on the left, ahead of it on the right. An open circle there is a branch that was merged.
     </li>
     <li>
       <strong>Active, Quiet and Merged</strong> at the bottom show or hide those branches. Quiet ones had no commits for a month.

@@ -37,10 +37,23 @@ const PALETTE: [string, string][] = [
 ];
 const MAIN: [string, string] = ['#7b2ff7', '#6a1ee6'];
 
+/** The stylesheet mixes some colours, which come back as "oklab(…)". One pixel turns those into plain rgb. */
+let pixel: CanvasRenderingContext2D | null = null;
+function plain(color: string): string {
+  if (/^(rgb|#)/.test(color)) return color;
+  pixel ??= Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d', { willReadFrequently: true });
+  if (!pixel) return color;
+  pixel.clearRect(0, 0, 1, 1);
+  pixel.fillStyle = color;
+  pixel.fillRect(0, 0, 1, 1);
+  const [r, g, b, a] = pixel.getImageData(0, 0, 1, 1).data;
+  return a === 255 ? `rgb(${r}, ${g}, ${b})` : `rgba(${r}, ${g}, ${b}, ${(a / 255).toFixed(3)})`;
+}
+
 function resolve(probe: HTMLElement, css: string, fallback: string): string {
   probe.style.color = fallback;
   probe.style.color = css;
-  return getComputedStyle(probe).color || fallback;
+  return plain(getComputedStyle(probe).color || fallback);
 }
 
 export function readTheme(): Theme {
@@ -52,12 +65,13 @@ export function readTheme(): Theme {
   const t: Theme = {
     dark,
     plain: body.classList.contains('vscode-high-contrast') || body.classList.contains('vscode-high-contrast-light'),
-    bg: resolve(probe, 'var(--vscode-editor-background)', dark ? '#1e1e1e' : '#ffffff'),
+    // The same surfaces as in the stylesheet, so what is drawn blends in with what is around it.
+    bg: resolve(probe, 'var(--bg)', dark ? '#1e1e1e' : '#ffffff'),
     fg: resolve(probe, 'var(--vscode-foreground)', dark ? '#cccccc' : '#333333'),
     muted: resolve(probe, 'var(--vscode-descriptionForeground)', dark ? '#9d9d9d' : '#717171'),
     faint: dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.07)',
-    border: resolve(probe, 'var(--vscode-widget-border, var(--vscode-panel-border))', dark ? '#454545' : '#d4d4d4'),
-    surface: resolve(probe, 'var(--vscode-sideBar-background, var(--vscode-editorWidget-background))', dark ? '#252526' : '#f3f3f3'),
+    border: resolve(probe, 'var(--line)', dark ? '#454545' : '#d4d4d4'),
+    surface: resolve(probe, 'var(--bar)', dark ? '#252526' : '#f3f3f3'),
     accent: resolve(probe, 'var(--vscode-focusBorder)', '#007fd4'),
     font: getComputedStyle(body).fontFamily || 'sans-serif',
   };
