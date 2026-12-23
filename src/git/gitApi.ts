@@ -21,6 +21,8 @@ export interface RepositoryState {
 export interface Repository {
   readonly rootUri: vscode.Uri;
   readonly state: RepositoryState;
+  /** Runs `git fetch`, with VS Code's own sign-in for private repositories. */
+  fetch(remote?: string, ref?: string, depth?: number): Promise<void>;
 }
 
 export interface API {

@@ -131,7 +131,7 @@ export class GalaxyController {
     this.canvas.className = 'galaxy-stars';
     this.inkCanvas.className = 'galaxy-ink';
     this.inkCanvas.setAttribute('role', 'img');
-    this.inkCanvas.setAttribute('aria-label', 'The git history as a galaxy. The oldest commits are at the centre, the newest on the rim.');
+    this.inkCanvas.setAttribute('aria-label', 'The git history as a galaxy. The oldest commits are at the centre, the newest on the rim. The list view has the same commits as text.');
     host.append(this.canvas, this.inkCanvas);
     this.card = new Card(() => (this.dirty = true), cb.onPark);
     this.bindInput();

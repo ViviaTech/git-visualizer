@@ -263,8 +263,10 @@ const MAX_STAR = 20;
 const MAX_PULL_STAR = 44;
 /** Brightness of stars too far away to see their real size. */
 const FAR_GLOW = 0.55;
-/** Up to this many pull requests, stars keep their full light from afar. */
-const CROWD = 4000;
+/** Up to this many commits, stars keep their full light from afar. */
+const CROWD = 1500;
+/** The same for pull requests, which lie further apart. */
+const PULL_CROWD = 4000;
 /** The bright disc of a star, as a part of its size. */
 const DISC = 0.6;
 
@@ -350,13 +352,14 @@ export class GalaxyScene {
     this.clear();
     const rgb = colors.map(toRgb);
     this.shared.uMaxStar.value = pulls ? MAX_PULL_STAR : MAX_STAR;
-    // Tens of thousands of stars add up to a white disc, so the more there are, the dimmer from afar.
-    const crowd = pulls ? Math.min(1, CROWD / Math.max(1, data.commits.length)) : 1;
+    // Thousands of stars add up to a white disc. The more there are, the dimmer they are
+    // from afar and the less white their cores, so what adds up is still their colour.
+    const crowd = Math.min(1, (pulls ? PULL_CROWD : CROWD) / Math.max(1, data.commits.length));
     this.shared.uFarStar.value = pulls ? 0.95 * crowd ** 0.4 : 0;
-    this.shared.uFarGlow.value = FAR_GLOW * crowd ** 0.95;
-    this.shared.uFarLine.value = crowd ** 0.7;
-    // Their colour says something, so it shows more than on other stars.
-    this.shared.uFarWhite.value = pulls ? 0.35 * crowd : 0.72;
+    this.shared.uFarGlow.value = FAR_GLOW * crowd ** (pulls ? 0.95 : 0.25);
+    this.shared.uFarLine.value = crowd ** (pulls ? 0.7 : 0.35);
+    // The colour of a pull request says something, so it shows more than on other stars.
+    this.shared.uFarWhite.value = pulls ? 0.35 * crowd : 0.72 * crowd ** 0.6;
     this.camera.far = Math.max(4000, galaxy.radius * 14);
     this.camera.updateProjectionMatrix();
     this.addScenery(data, galaxy, rgb);

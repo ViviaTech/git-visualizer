@@ -177,12 +177,17 @@ kbd {
   align-items: center;
   gap: 10px;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 280px;
 }
 
 .repo-name {
+  /* What is left goes to the branch, which shrinks to make room. */
+  flex-shrink: 0;
+  max-width: calc(100% - 58px);
   font-weight: 600;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .head-chip {
@@ -195,6 +200,11 @@ kbd {
   font-size: 12px;
   white-space: nowrap;
   max-width: 220px;
+  min-width: 48px;
+}
+
+.head-name {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -204,6 +214,8 @@ kbd {
 }
 
 .stats {
+  min-width: 0;
+  flex-shrink: 60;
   color: var(--muted);
   font-size: 12px;
   white-space: nowrap;
@@ -223,7 +235,8 @@ kbd {
   position: relative;
   display: flex;
   align-items: center;
-  width: min(360px, 40vw);
+  flex: 0 4 360px;
+  min-width: 150px;
 }
 
 .search > .icon {
@@ -489,7 +502,37 @@ kbd {
 }
 
 canvas.map {
+  position: relative;
   display: block;
+}
+
+/* Glows behind HEAD. It pulses for ten seconds when it comes into view, then rests: an endless
+   animation keeps the graphics card busy. The map itself only draws when something changes. */
+.head-glow {
+  position: absolute;
+  left: -12px;
+  top: -12px;
+  width: 24px;
+  height: 24px;
+}
+
+.head-glow::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.18;
+  animation: glow 1.2s ease-in-out 8 alternate;
+}
+
+@keyframes glow {
+  from {
+    transform: scale(0.88);
+  }
+  to {
+    transform: scale(1.12);
+  }
 }
 
 .map-controls {
@@ -965,22 +1008,6 @@ canvas.map {
   }
 }
 
-@media (max-width: 760px) {
-  .app.with-side,
-  .app.with-side.with-details {
-    grid-template-columns: 0 minmax(0, 1fr) 0;
-  }
-  .app.with-side .sidebar {
-    display: none;
-  }
-  .app.with-details,
-  .app.with-side.with-details {
-    grid-template-columns: 0 minmax(0, 1fr) 300px;
-  }
-  .stats {
-    display: none;
-  }
-}
 
 /* ---------- Buttons (extra) ---------- */
 .btn.secondary {
@@ -1210,7 +1237,6 @@ canvas.map {
 
 .pop-row:disabled {
   cursor: default;
-  opacity: 0.7;
 }
 
 .pop-main {
@@ -1302,6 +1328,35 @@ canvas.map {
   gap: 5px;
   font-size: 11.5px;
   color: var(--muted);
+}
+
+.pr-fetch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--link);
+}
+
+.pop-row:disabled .pr-fetch {
+  color: var(--muted);
+}
+
+.spinner.small {
+  width: 11px;
+  height: 11px;
+  border-width: 1.5px;
+}
+
+.pr-branch > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.popover.pulls {
+  width: 420px;
 }
 
 .pr-draft {
@@ -1484,7 +1539,37 @@ canvas.map {
   display: block;
 }
 
+/* The rows as text, for screen readers. They lie on top of the drawn ones and let the mouse through. */
+.list-rows {
+  /* The header covers this much, so getting the focus doesn't scroll the list. */
+  scroll-margin-top: 28px;
+  position: absolute;
+  left: 0;
+  right: 0;
+  overflow: hidden;
+  outline: none;
+  pointer-events: none;
+}
+
+.list-rows > div {
+  position: absolute;
+  left: 0;
+  right: 0;
+  overflow: hidden;
+  opacity: 0;
+}
+
+.list-host:has(.list-rows:focus-visible)::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--focus);
+  pointer-events: none;
+}
+
 .stage.list-mode .map,
+.stage.list-mode .head-glow,
+.stage.galaxy-mode .head-glow,
 .stage.list-mode .map-controls,
 .stage.list-mode .minimap,
 .stage.list-mode .zoom-chip {
@@ -1756,4 +1841,139 @@ canvas.map {
 .d-note p {
   margin: 0;
   overflow-wrap: anywhere;
+}
+
+/* ---------- Narrow tab, like next to an editor ---------- */
+
+/* The branch list lies over the history. */
+.sidebar.drawer {
+  grid-area: map;
+  z-index: 20;
+  width: min(280px, 85%);
+  box-shadow: 8px 0 24px var(--shadow);
+}
+
+.drawer-back {
+  grid-area: map;
+  z-index: 19;
+  background: rgba(0, 0, 0, 0.25);
+}
+
+@media (max-width: 1040px) {
+  .stats {
+    display: none;
+  }
+}
+
+@media (max-width: 760px) {
+  .toolbar {
+    gap: 6px;
+  }
+
+  .tool-group {
+    border-left: none;
+    padding-left: 0;
+  }
+
+  .search-kbd,
+  .seg button:not(.on) .seg-name {
+    display: none;
+  }
+
+  .seg button {
+    height: 26px;
+    padding: 0 8px;
+  }
+
+  /* Search is a button until you use it. Then it covers the toolbar. */
+  .search {
+    flex: 0 0 28px;
+    min-width: 0;
+    height: 28px;
+    border-radius: var(--r);
+  }
+
+  .search > .icon {
+    left: 7px;
+  }
+
+  .search input {
+    height: 28px;
+    padding: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+
+  .search:hover {
+    background: var(--hover);
+  }
+
+  .search:focus-within {
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    height: auto;
+    padding: 0 10px;
+    border-radius: 0;
+    background: var(--bg);
+  }
+
+  .search:focus-within > .icon {
+    left: 19px;
+  }
+
+  .search:focus-within input {
+    height: 30px;
+    padding: 0 10px 0 30px;
+    opacity: 1;
+    cursor: text;
+  }
+
+  .search:focus-within .search-results {
+    top: 42px;
+    left: 10px;
+    right: 10px;
+  }
+
+  .pop-anchor {
+    position: static;
+  }
+
+  .popover,
+  .popover.pulls {
+    top: 40px;
+    right: 8px;
+    max-width: calc(100% - 16px);
+  }
+
+  .app.with-details {
+    grid-template-columns: 0 minmax(0, 1fr) min(300px, 50%);
+  }
+}
+
+@media (max-width: 440px) {
+  .head-chip {
+    display: none;
+  }
+
+  .repo-name {
+    max-width: 100%;
+  }
+}
+
+/* Taller than wide: the details go below, so the history keeps its width. */
+@media (max-width: 760px) and (min-height: 520px) {
+  .app.with-details {
+    grid-template-columns: 0 minmax(0, 1fr) 0;
+    grid-template-rows: auto minmax(0, 1fr) 44%;
+    grid-template-areas:
+      'top top top'
+      'side map map'
+      'details details details';
+  }
+
+  .app.with-details .details {
+    border-left: none;
+    border-top: 1px solid var(--border);
+  }
 }

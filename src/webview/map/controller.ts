@@ -7,8 +7,11 @@ import type { PullCommit } from '../../core/types';
 import { Camera, MIN_KY, type View } from './camera';
 import { MINI_H, MINI_W, Minimap } from './minimap';
 import { COL_W, LANE_H, recolor, type Model } from './model';
-import { TIMELINE_H, drawFrame, pickCommit, type LabelHit, type Rect, type Stub } from './render';
+import { TIMELINE_H, drawFrame, pickCommit, type FrameResult, type LabelHit, type Rect, type Stub } from './render';
 import { readTheme, type Theme } from './theme';
+
+/** Radius of the glow element in the stylesheet, in pixels. */
+const GLOW_R = 12;
 
 export type Hover =
   | { kind: 'commit'; index: number; x: number; y: number }
@@ -70,8 +73,7 @@ export class MapController {
   private labels: LabelHit[] = [];
   private stubs: Stub[] = [];
   private work: Rect | null = null;
-  private headVisible = false;
-  private dirty = true;
+  private stale = true;
   private paused = false;
   private raf = 0;
   private lastStatus = '';
@@ -89,6 +91,8 @@ export class MapController {
     private stage: HTMLElement,
     private canvas: HTMLCanvasElement,
     mini: HTMLCanvasElement,
+    /** The glow behind HEAD. CSS makes it pulse. */
+    private glow: HTMLElement,
     private cb: MapCallbacks,
   ) {
     this.ctx = canvas.getContext('2d')!;
@@ -103,11 +107,23 @@ export class MapController {
       () => mo.disconnect(),
     );
     this.resize();
-    const tick = (now: number) => {
+  }
+
+  /** Setting it asks for a frame. Without one to draw, nothing runs at all. */
+  private get dirty(): boolean {
+    return this.stale;
+  }
+  private set dirty(on: boolean) {
+    this.stale = on;
+    if (on) this.wake();
+  }
+
+  private wake(): void {
+    if (this.raf || this.paused) return;
+    this.raf = requestAnimationFrame((now) => {
+      this.raf = 0;
       this.frame(now);
-      this.raf = requestAnimationFrame(tick);
-    };
-    this.raf = requestAnimationFrame(tick);
+    });
   }
 
   dispose(): void {
@@ -128,9 +144,27 @@ export class MapController {
 
   setState(s: Partial<MapState>): void {
     const rebuild = s.focus !== undefined && s.focus !== this.state.focus || s.hidden !== undefined && s.hidden !== this.state.hidden;
+    const hash = this.selectedHash;
     this.state = { ...this.state, ...s };
     if (rebuild) this.rebuildMinimap();
+    if (this.selectedHash !== hash) this.keepSelected();
     this.dirty = true;
+  }
+
+  private get selectedHash(): string | undefined {
+    return this.model?.data.commits[this.state.selected]?.hash;
+  }
+
+  /** The details that open take room from the map. Moves it when they would cover the selected commit. */
+  private keepSelected(): void {
+    const m = this.model;
+    const c = m?.data.commits[this.state.selected];
+    if (!m || !c || this.paused || this.cam.flying) return;
+    const x = m.X(c.gen) * this.cam.kx + this.cam.tx;
+    const y = m.Y(m.laneOf[this.state.selected]) * this.cam.ky + this.cam.ty;
+    const dx = Math.min(0, this.W - 40 - x);
+    const dy = Math.min(0, this.H - 60 - y);
+    if (dx || dy) this.fly({ ...this.cam.snapshot(), tx: this.cam.tx + dx, ty: this.cam.ty + dy });
   }
 
   private rebuildMinimap(): void {
@@ -145,12 +179,14 @@ export class MapController {
   }
 
   private resize(): void {
+    const { W, H } = this;
     this.W = this.stage.clientWidth;
     this.H = this.stage.clientHeight;
     this.canvas.width = Math.round(this.W * this.dpr);
     this.canvas.height = Math.round(this.H * this.dpr);
     this.canvas.style.width = `${this.W}px`;
     this.canvas.style.height = `${this.H}px`;
+    if (this.W < W || this.H < H) this.keepSelected();
     this.dirty = true;
   }
 
@@ -403,7 +439,7 @@ export class MapController {
     if (this.paused) return;
     const moving = this.cam.step(now);
     const m = this.model;
-    if (!m || !(this.dirty || moving || (this.headVisible && !this.reducedMotion))) return;
+    if (!m || !(this.dirty || moving)) return;
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     const res = drawFrame(this.ctx, this.W, this.H, this.cam, this.theme, m, {
       ...this.state,
@@ -411,14 +447,12 @@ export class MapController {
       hover: this.hover,
       hoverStub: this.hoverStub,
       axisActive: this.axisHover || !!this.drag?.axis,
-      now,
-      reducedMotion: this.reducedMotion,
       reserved: this.reserved(),
     });
     this.labels = res.labels;
     this.stubs = res.stubs;
     this.work = res.work;
-    this.headVisible = res.headVisible;
+    this.placeGlow(res.head);
     this.minimap.draw(this.cam, this.W, this.H, this.theme);
     const level = res.level === 'lines' ? 'branches' : res.level === 'messages' ? 'messages' : 'commits';
     const status = `Time ${Math.round(this.cam.kx * 100)}% · lanes ${Math.round(this.cam.ky * 100)}% · ${level}`;
@@ -427,5 +461,14 @@ export class MapController {
       this.cb.onStatus(status);
     }
     this.dirty = false;
+    if (moving) this.wake();
+  }
+
+  private placeGlow(head: FrameResult['head']): void {
+    const { style } = this.glow;
+    this.glow.hidden = !head;
+    if (!head) return;
+    style.transform = `translate(${head.x}px, ${head.y}px) scale(${head.r / GLOW_R})`;
+    style.color = head.color;
   }
 }

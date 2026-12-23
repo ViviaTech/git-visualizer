@@ -77,3 +77,12 @@ export function computeListLayout(data: GraphData, hidden: ReadonlySet<number> =
   }
   return { rows, rowOf, colOf, top, bottom, columns: Math.max(1, colEnd.length) };
 }
+
+/** How many columns the rows from `first` to `last` need, counting from main's. */
+export function columnsBetween(l: ListLayout, first: number, last: number): number {
+  let most = 0;
+  for (let i = 0; i < l.colOf.length; i++) {
+    if (l.colOf[i] > most && l.top[i] <= last && l.bottom[i] >= first) most = l.colOf[i];
+  }
+  return most + 1;
+}

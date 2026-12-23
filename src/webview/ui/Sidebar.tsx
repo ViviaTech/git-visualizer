@@ -5,6 +5,8 @@ import { shortTime } from './format';
 import { Icon } from './icons';
 
 interface Props {
+  /** Lies over the history instead of next to it. */
+  over: boolean;
   data: GraphData;
   colors: string[];
   focus: number;
@@ -52,7 +54,7 @@ export function Sidebar(p: Props) {
   const match = (name: string) => !q || name.toLowerCase().includes(q);
 
   return (
-    <aside class="sidebar" aria-label="Branches">
+    <aside class={`sidebar ${p.over ? 'drawer' : ''}`} aria-label="Branches">
       <div class="side-filter">
         <Icon name="search" size={14} />
         <input

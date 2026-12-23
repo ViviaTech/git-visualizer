@@ -97,6 +97,10 @@
         toWebview(m.type === 'stats' ? { type: 'stats', stats: j } : { type: 'avatars', urls: j });
       }
       if (m.type === 'action') toWebview({ type: 'toast', text: '(VS Code would run: ' + m.action.kind + ')' });
+      if (m.type === 'fetch') {
+        toWebview({ type: 'toast', text: '(VS Code would fetch ' + m.branch + ')' });
+        toWebview({ type: 'fetched', branch: m.branch, ok: false });
+      }
       if (m.type === 'openUrl') toWebview({ type: 'toast', text: '(VS Code would open ' + m.url + ')' });
       if (m.type === 'signInGitHub') toWebview({ type: 'toast', text: '(VS Code would ask you to sign in to GitHub)' });
       if (m.type === 'copy') toWebview({ type: 'toast', text: 'Copied ' + m.label });

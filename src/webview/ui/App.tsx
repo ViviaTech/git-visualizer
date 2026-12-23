@@ -18,7 +18,7 @@ import { Icon } from './icons';
 import { Legend } from './Legend';
 import { ContextMenu, type MenuItem } from './Menu';
 import { PeoplePopover, people, personKey } from './People';
-import { PullsPopover, matchPulls } from './Pulls';
+import { PullsPopover, matchPulls, pullTip } from './Pulls';
 import { Search } from './Search';
 import { Sidebar } from './Sidebar';
 import { usePullStars } from './usePullStars';
@@ -26,6 +26,8 @@ import { loadSettings, openRepoSettings, post, saveSettings } from './vscode';
 
 type Status = { kind: 'loading' } | { kind: 'ready' } | { kind: 'error'; message: string };
 const VIEWS: Settings['view'][] = ['list', 'map', 'galaxy'];
+/** Below this width the toolbar, branch list and details take less room. The stylesheet has the same number. */
+const NARROW = '(max-width: 760px)';
 type MenuState = { target: ContextTarget; x: number; y: number } | null;
 
 /** Older commit first: lower generation, then earlier time. */
@@ -57,6 +59,28 @@ export function App() {
   const [pulls, setPulls] = useState<PullsInfo | null>(null);
   const [menu, setMenu] = useState<MenuState>(null);
   const [popover, setPopover] = useState<'people' | 'pulls' | null>(null);
+  const [fetching, setFetching] = useState<string | null>(null);
+  /** The last branch that arrived, and why it may not show. */
+  const [arrived, setArrived] = useState<{ branch: string; remotesOff: boolean } | null>(null);
+  const [absent, setAbsent] = useState<Map<string, string>>(new Map());
+  const [narrow, setNarrow] = useState(() => window.matchMedia(NARROW).matches);
+  /** In a narrow tab, the branch list opens over the history. */
+  const [drawer, setDrawer] = useState(false);
+  /** Where the toolbar's "more" menu hangs. */
+  const [more, setMore] = useState<{ x: number; y: number } | null>(null);
+  const sidebar = narrow ? drawer : settings.sidebar;
+  const toggleSidebar = () => (narrow ? setDrawer(!drawer) : update({ sidebar: !settings.sidebar }));
+
+  useEffect(() => {
+    const query = window.matchMedia(NARROW);
+    const onChange = () => {
+      setNarrow(query.matches);
+      setDrawer(false);
+      setMore(null);
+    };
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
+  }, []);
 
   // Follow VS Code theme changes (it toggles classes on <body>).
   useEffect(() => {
@@ -68,6 +92,7 @@ export function App() {
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const miniRef = useRef<HTMLCanvasElement>(null);
+  const glowRef = useRef<HTMLDivElement>(null);
   const ctrl = useRef<MapController | null>(null);
   const listHost = useRef<HTMLDivElement>(null);
   const list = useRef<ListView | null>(null);
@@ -161,7 +186,7 @@ export function App() {
 
   // --- Map controller -------------------------------------------------------------
   useEffect(() => {
-    const c = new MapController(stageRef.current!, canvasRef.current!, miniRef.current!, {
+    const c = new MapController(stageRef.current!, canvasRef.current!, miniRef.current!, glowRef.current!, {
       onSelect: select,
       onCompare: compareWith,
       onContext: (target, x, y) => {
@@ -268,7 +293,7 @@ export function App() {
   const galaxyPose = useRef<Pose | null>(null);
   const galaxySnapshot = useRef<typeof snapshot>(null);
   const canFly = useRef(true);
-  canFly.current = !menu && !popover && !help;
+  canFly.current = !menu && !popover && !more && !help;
   useEffect(() => {
     if (!isGalaxy || !galaxyHost.current) return;
     let g: GalaxyController;
@@ -366,6 +391,10 @@ export function App() {
         setAvatars(new Map());
         list.current?.askPhotosAgain();
       } else if (m.type === 'pulls') setPulls(m.pulls);
+      else if (m.type === 'fetched') {
+        setFetching(null);
+        if (m.ok) setArrived({ branch: m.branch, remotesOff: !!m.remotesOff });
+      }
       else if (m.type === 'stats') setStats((d) => new Map([...d, ...Object.entries(m.stats)]));
       else if (m.type === 'avatars') setAvatars((d) => new Map([...d, ...Object.entries(m.urls)]));
       else if (m.type === 'error') setStatus({ kind: 'error', message: m.message });
@@ -396,6 +425,23 @@ export function App() {
     if (viewRef.current === 'list') list.current?.scrollToCommit(i);
     else viewer()?.flyToCommit(i);
   }, []);
+  // The branch of a pull request arrived: go there, unless you moved on to something else.
+  useEffect(() => {
+    const pr = arrived && pulls?.items.find((p) => p.branch === arrived.branch);
+    if (!arrived || !pr || !graph) return;
+    setArrived(null);
+    const tip = pullTip(graph, pulls!, pr);
+    if (tip < 0) {
+      const why = arrived.remotesOff ? 'Fetched, but remote branches are turned off in the settings' : 'Fetched, but older than the commits loaded here';
+      setAbsent((a) => new Map(a).set(pr.branch, why));
+      return;
+    }
+    setToast(`Fetched ${pr.branch}`);
+    if (popover !== 'pulls') return;
+    setPopover(null);
+    goToCommit(tip);
+  }, [arrived]);
+
   /** Arrow keys: one row in the list, or one commit along the branch in the galaxy. */
   const step = (delta: number) => {
     const next = (isGalaxy ? galaxy.current?.neighbour(selected, -delta) : list.current?.neighbour(selected, delta)) ?? -1;
@@ -489,11 +535,20 @@ export function App() {
     ...(isGalaxy ? [] : [{ label: 'Fit time to width', icon: 'fitTime', run: () => ctrl.current?.fitTime() }]),
   ];
 
+  /** What the toolbar has no room for in a narrow tab. */
+  const moreMenu = (): MenuItem[] => [
+    { label: settings.dimMerged ? 'Show merged branches in full colour' : 'Fade merged branches', icon: 'fade', run: () => update({ dimMerged: !settings.dimMerged }) },
+    ...(settings.view === 'map' ? [{ label: settings.shorten ? 'Draw long lines in full' : 'Shorten long lines', icon: 'scissors', run: () => update({ shorten: !settings.shorten }) }] : []),
+    { label: 'Refresh', icon: 'refresh', run: () => post({ type: 'refresh' }) },
+    'sep',
+    { label: isGalaxy ? 'How to read the galaxy' : 'How to read the map', icon: 'help', hint: '?', run: () => setHelp(true) },
+  ];
+
   // --- Keyboard ---------------------------------------------------------------------------
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // Open menus and popovers handle their own keys.
-      if (menu || popover) return;
+      if (menu || popover || more) return;
       const typing = (e.target as HTMLElement).tagName === 'INPUT';
       if ((e.key === '/' && !typing) || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f')) {
         e.preventDefault();
@@ -516,8 +571,8 @@ export function App() {
         V: nextView,
         h: goHead,
         H: goHead,
-        b: () => update({ sidebar: !settings.sidebar }),
-        B: () => update({ sidebar: !settings.sidebar }),
+        b: toggleSidebar,
+        B: toggleSidebar,
         '?': () => setHelp(true),
         a: () => setPopover('people'),
         A: () => setPopover('people'),
@@ -525,8 +580,15 @@ export function App() {
         ArrowRight: () => (isGalaxy ? step(-1) : c?.pan(-90, 0)),
         ArrowUp: () => (isList || isGalaxy ? step(-1) : c?.pan(0, 90)),
         ArrowDown: () => (isList || isGalaxy ? step(1) : c?.pan(0, -90)),
+        ...(isList && {
+          PageUp: () => step(-(list.current?.page ?? 1)),
+          PageDown: () => step(list.current?.page ?? 1),
+          Home: () => step(-Infinity),
+          End: () => step(Infinity),
+        }),
         Escape: () => {
           if (help) setHelp(false);
+          else if (drawer) setDrawer(false);
           else if (comparing) setCompare(-1);
           else if (selected >= 0) setSelected(-1);
           else if (focus >= 0) setFocus(-1);
@@ -588,23 +650,25 @@ export function App() {
   );
 
   return (
-    <div class={`app ${settings.sidebar ? 'with-side' : ''} ${selected >= 0 && graph && !isGalaxy ? 'with-details' : ''}`}>
+    <div class={`app ${sidebar && !narrow ? 'with-side' : ''} ${selected >= 0 && graph && !isGalaxy ? 'with-details' : ''}`}>
       <header class="toolbar">
         <button
-          class={`icon-btn ${settings.sidebar ? 'on' : ''}`}
+          class={`icon-btn ${sidebar ? 'on' : ''}`}
           title="Branch list (B)"
           aria-label="Toggle branch list"
-          aria-pressed={settings.sidebar}
-          onClick={() => update({ sidebar: !settings.sidebar })}
+          aria-pressed={sidebar}
+          onClick={toggleSidebar}
         >
           <Icon name="sidebar" />
         </button>
         <div class="repo">
-          <span class="repo-name">{graph?.repoName ?? 'Git Graph'}</span>
+          <span class="repo-name" title={graph?.repoName}>
+            {graph?.repoName ?? 'Git Graph'}
+          </span>
           {headChain && (
             <button class="head-chip" onClick={goHead} title="Go to HEAD (H)">
               <span class="dot" style={{ background: colors[graph!.commits[graph!.head].chain] }} />
-              {graph!.headBranch ?? 'detached HEAD'}
+              <span class="head-name">{graph!.headBranch ?? 'detached HEAD'}</span>
             </button>
           )}
           {graph && (
@@ -616,17 +680,17 @@ export function App() {
         </div>
         <Search data={graph} colors={colors} focusKey={searchFocus} onPickChain={(i) => { setSelected(-1); focusChain(i); }} onPickCommit={(i) => { setFocus(-1); goToCommit(i); }} />
         <div class="seg" role="group" aria-label="View">
-          <button class={isList ? 'on' : ''} aria-pressed={isList} title="One commit per row (V)" onClick={() => update({ view: 'list' })}>
+          <button class={isList ? 'on' : ''} aria-pressed={isList} aria-label="List" title="One commit per row (V)" onClick={() => update({ view: 'list' })}>
             <Icon name="list" size={14} />
-            List
+            <span class="seg-name">List</span>
           </button>
-          <button class={settings.view === 'map' ? 'on' : ''} aria-pressed={settings.view === 'map'} title="Pan and zoom the history (V)" onClick={() => update({ view: 'map' })}>
+          <button class={settings.view === 'map' ? 'on' : ''} aria-pressed={settings.view === 'map'} aria-label="Map" title="Pan and zoom the history (V)" onClick={() => update({ view: 'map' })}>
             <Icon name="map" size={14} />
-            Map
+            <span class="seg-name">Map</span>
           </button>
-          <button class={isGalaxy ? 'on' : ''} aria-pressed={isGalaxy} title="Fly through the history in 3D (V)" onClick={() => update({ view: 'galaxy' })}>
+          <button class={isGalaxy ? 'on' : ''} aria-pressed={isGalaxy} aria-label="Galaxy" title="Fly through the history in 3D (V)" onClick={() => update({ view: 'galaxy' })}>
             <Icon name="galaxy" size={14} />
-            Galaxy
+            <span class="seg-name">Galaxy</span>
           </button>
         </div>
         <div class="tool-group" role="group" aria-label="Filters">
@@ -658,48 +722,89 @@ export function App() {
                 {pulls.state === 'signin' && <span class="badge dot-badge" />}
               </button>
               {popover === 'pulls' && graph && (
-                <PullsPopover pulls={pulls} matched={matched} colors={colors} onGo={(i) => { select(-1); focusChain(i); }} onClose={() => setPopover(null)} />
+                <PullsPopover
+                  data={graph}
+                  pulls={pulls}
+                  matched={matched}
+                  colors={colors}
+                  fetching={{
+                    branch: fetching,
+                    absent,
+                    start: (branch) => {
+                      setFetching(branch);
+                      post({ type: 'fetch', branch });
+                    },
+                  }}
+                  onGo={(i) => {
+                    select(-1);
+                    focusChain(i);
+                  }}
+                  onGoToCommit={(i) => {
+                    setFocus(-1);
+                    goToCommit(i);
+                  }}
+                  onClose={() => setPopover(null)}
+                />
               )}
             </div>
           )}
         </div>
-        <div class="tool-group" role="group" aria-label="Map options">
+        {narrow ? (
           <button
-            hidden={settings.view !== 'map'}
-            class={`icon-btn ${settings.shorten ? 'on' : ''}`}
-            title={settings.shorten ? 'Long lines are shortened (click to draw them in full)' : 'Shorten long lines'}
-            aria-pressed={settings.shorten}
-            aria-label="Shorten long lines"
-            onClick={() => update({ shorten: !settings.shorten })}
+            class={`icon-btn ${more ? 'on' : ''}`}
+            title="More"
+            aria-label="More"
+            aria-haspopup="menu"
+            aria-expanded={!!more}
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              setMore({ x: r.right, y: r.bottom + 6 });
+            }}
           >
-            <Icon name="scissors" />
+            <Icon name="more" />
           </button>
-          <button
-            class={`icon-btn ${settings.dimMerged ? 'on' : ''}`}
-            title={settings.dimMerged ? 'Merged branches are faded (click to show them in full colour)' : 'Fade merged branches'}
-            aria-pressed={settings.dimMerged}
-            aria-label="Fade merged branches"
-            onClick={() => update({ dimMerged: !settings.dimMerged })}
-          >
-            <Icon name="fade" />
-          </button>
-          <button class="icon-btn" title="Refresh" aria-label="Refresh" onClick={() => post({ type: 'refresh' })}>
-            <Icon name="refresh" />
-          </button>
-          <button class="icon-btn" title={isGalaxy ? 'How to read the galaxy (?)' : 'How to read the map (?)'} aria-label="Help" onClick={() => setHelp(true)}>
-            <Icon name="help" />
-          </button>
-        </div>
+        ) : (
+          <div class="tool-group" role="group" aria-label="Map options">
+            <button
+              hidden={settings.view !== 'map'}
+              class={`icon-btn ${settings.shorten ? 'on' : ''}`}
+              title={settings.shorten ? 'Long lines are shortened (click to draw them in full)' : 'Shorten long lines'}
+              aria-pressed={settings.shorten}
+              aria-label="Shorten long lines"
+              onClick={() => update({ shorten: !settings.shorten })}
+            >
+              <Icon name="scissors" />
+            </button>
+            <button
+              class={`icon-btn ${settings.dimMerged ? 'on' : ''}`}
+              title={settings.dimMerged ? 'Merged branches are faded (click to show them in full colour)' : 'Fade merged branches'}
+              aria-pressed={settings.dimMerged}
+              aria-label="Fade merged branches"
+              onClick={() => update({ dimMerged: !settings.dimMerged })}
+            >
+              <Icon name="fade" />
+            </button>
+            <button class="icon-btn" title="Refresh" aria-label="Refresh" onClick={() => post({ type: 'refresh' })}>
+              <Icon name="refresh" />
+            </button>
+            <button class="icon-btn" title={isGalaxy ? 'How to read the galaxy (?)' : 'How to read the map (?)'} aria-label="Help" onClick={() => setHelp(true)}>
+              <Icon name="help" />
+            </button>
+          </div>
+        )}
       </header>
 
-      {settings.sidebar && graph && (
+      {narrow && drawer && <div class="drawer-back" onClick={() => setDrawer(false)} />}
+      {sidebar && graph && (
         <Sidebar
+          over={narrow}
           data={graph}
           colors={colors}
           focus={focus}
           hidden={hidden}
           folded={settings.folded}
           onFocus={(i) => {
+            setDrawer(false);
             setSelected(-1);
             focusChain(i);
           }}
@@ -707,6 +812,7 @@ export function App() {
           onSetHidden={(list, hide) => toggleHidden(list.map((i) => graph.chains[i].name), hide)}
           onToggleFold={(id) => update({ folded: settings.folded.includes(id) ? settings.folded.filter((f) => f !== id) : [...settings.folded, id] })}
           onGoToCommit={(i) => {
+            setDrawer(false);
             setFocus(-1);
             goToCommit(i);
           }}
@@ -721,7 +827,8 @@ export function App() {
       <main class={`stage ${isList ? 'list-mode' : ''} ${isGalaxy ? 'galaxy-mode' : ''}`} ref={stageRef}>
         {isList && <div key="list" class="list-host" ref={listHost} />}
         {isGalaxy && <div key="galaxy" class="galaxy-host" ref={galaxyHost} />}
-        <canvas ref={canvasRef} class="map" role="img" aria-label="Map of the git history. Newest commits are on the left." />
+        <div ref={glowRef} class="head-glow" hidden />
+        <canvas ref={canvasRef} class="map" role="img" aria-label="Map of the git history. Newest commits are on the left. The list view has the same commits as text." />
         <div class="map-controls" role="group" aria-label="Zoom">
           <button class="icon-btn" title="Zoom in (+)" aria-label="Zoom in" onClick={() => viewer()?.zoom(1.5)}>
             <Icon name="plus" />
@@ -770,7 +877,7 @@ export function App() {
         </div>
         {hover && graph && <Tooltip hover={hover} graph={graph} colors={colors} />}
         {status.kind === 'loading' && !graph && (
-          <div class="overlay">
+          <div class="overlay" role="status">
             <span class="spinner" />
             <span>Reading history…</span>
           </div>
@@ -820,7 +927,7 @@ export function App() {
             )}
           </div>
         )}
-        {toast && <div class="toast">{toast}</div>}
+        <div role="status">{toast && <div class="toast">{toast}</div>}</div>
       </main>
 
       {!isGalaxy && panel}
@@ -840,6 +947,8 @@ export function App() {
           onClose={() => setMenu(null)}
         />
       )}
+
+      {more && <ContextMenu x={more.x} y={more.y} items={moreMenu()} onClose={() => setMore(null)} />}
 
       {help && <Help galaxy={isGalaxy} pulls={!!pullStars.numbers} onClose={() => setHelp(false)} />}
     </div>

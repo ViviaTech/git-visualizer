@@ -20,15 +20,34 @@ export function matchPulls(data: GraphData, pulls: PullsInfo | null): Map<number
   return out;
 }
 
+/** The newest commit of a pull request's branch, or -1 when it isn't loaded. Its branch may share a line with another. */
+export function pullTip(data: GraphData, pulls: PullsInfo, pr: PullRequest): number {
+  const at = (kind: string, name: string) => data.refs.find((r) => r.kind === kind && r.name === name)?.commit ?? -1;
+  const local = at('branch', pr.branch);
+  return local >= 0 ? local : at('remote', `${pulls.remote}/${pr.branch}`);
+}
+
+/** Getting the branch of a pull request that isn't in your copy yet. */
+export interface Fetching {
+  /** The branch on its way. */
+  branch: string | null;
+  /** Branches that arrived but don't show, with the reason. */
+  absent: Map<string, string>;
+  start(branch: string): void;
+}
+
 interface Props {
+  data: GraphData;
   pulls: PullsInfo;
   matched: Map<number, PullRequest>;
   colors: string[];
+  fetching: Fetching;
   onGo(chain: number): void;
+  onGoToCommit(commit: number): void;
   onClose(): void;
 }
 
-export function PullsPopover({ pulls, matched, colors, onGo, onClose }: Props) {
+export function PullsPopover({ data, pulls, matched, colors, fetching, onGo, onGoToCommit, onClose }: Props) {
   const chainOf = new Map<number, number>();
   matched.forEach((pr, chain) => !chainOf.has(pr.number) && chainOf.set(pr.number, chain));
   const open = (url: string) => post({ type: 'openUrl', url });
@@ -60,17 +79,24 @@ export function PullsPopover({ pulls, matched, colors, onGo, onClose }: Props) {
         <ul class="pop-list">
           {pulls.items.map((pr) => {
             const chain = chainOf.get(pr.number);
+            const tip = chain === undefined ? pullTip(data, pulls, pr) : -1;
+            const here = chain !== undefined || tip >= 0;
+            const coming = fetching.branch === pr.branch;
+            const absent = here ? undefined : fetching.absent.get(pr.branch);
+            const color = here ? colors[chain ?? data.commits[tip].chain] : undefined;
+            const go = () => {
+              if (!here) return fetching.start(pr.branch);
+              if (chain !== undefined) onGo(chain);
+              else onGoToCommit(tip);
+              onClose();
+            };
             return (
               <li key={pr.number} class="pr-row">
                 <button
                   class="pop-row"
-                  disabled={chain === undefined}
-                  title={chain === undefined ? `${pr.branch} isn’t on the map. Fetch to get it.` : `Go to ${pr.branch}`}
-                  onClick={() => {
-                    if (chain === undefined) return;
-                    onGo(chain);
-                    onClose();
-                  }}
+                  disabled={!here && (!!fetching.branch || !!absent)}
+                  title={here ? `Go to ${pr.branch}` : absent ? undefined : `${pr.branch} isn’t in your copy yet. Click to fetch it and go there.`}
+                  onClick={go}
                 >
                   <span class="pr-num">#{pr.number}</span>
                   <span class="pop-main">
@@ -79,10 +105,16 @@ export function PullsPopover({ pulls, matched, colors, onGo, onClose }: Props) {
                       {pr.title}
                     </span>
                     <span class="pr-branch">
-                      {chain !== undefined && <span class="dot" style={{ background: colors[chain] }} />}
-                      {pr.branch} · {pr.author}
+                      {color && <span class="dot" style={{ background: color }} />}
+                      <span>{absent ?? `${pr.branch} · ${pr.author}`}</span>
                     </span>
                   </span>
+                  {!here && !absent && (
+                    <span class="pr-fetch">
+                      {coming ? <span class="spinner small" /> : <Icon name="arrowDown" size={12} />}
+                      {coming ? 'Fetching…' : 'Fetch'}
+                    </span>
+                  )}
                 </button>
                 <button class="icon-btn small" title="Open on GitHub" aria-label={`Open pull request ${pr.number} on GitHub`} onClick={() => open(pr.url)}>
                   <Icon name="external" size={14} />

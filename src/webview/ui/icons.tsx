@@ -133,6 +133,7 @@ const paths: Record<string, JSX.Element> = {
     </>
   ),
   trash: <path d="M2.5 4.5h11M6 4.5V2.8h4v1.7M4 4.5l.7 9h6.6l.7-9M6.7 7v4M9.3 7v4" />,
+  more: <path d="M3.5 8h.01M8 8h.01M12.5 8h.01" stroke-width="2.4" />,
   message: <path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2Z" />,
 };
 

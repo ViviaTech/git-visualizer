@@ -11,6 +11,8 @@ export type HostMessage =
   /** Reading a commit (`key` is its hash) or a comparison ("from..to") didn't work. */
   | { type: 'failed'; key: string; message: string }
   | { type: 'pulls'; pulls: PullsInfo }
+  /** A branch you asked for is here and the history was read again, or it didn't work. `remotesOff`: the setting hides remote branches. */
+  | { type: 'fetched'; branch: string; ok: boolean; remotesOff?: boolean }
   /** Lines added and removed, per commit hash. */
   | { type: 'stats'; stats: Record<string, [number, number]> }
   /** Photo URL per person key, or null when there is none. */
@@ -41,6 +43,8 @@ export type WebviewMessage =
   | { type: 'openChanges' }
   | { type: 'openUrl'; url: string }
   | { type: 'signInGitHub' }
+  /** Get the branch of a pull request from GitHub. */
+  | { type: 'fetch'; branch: string }
   | { type: 'action'; action: GitAction }
   | { type: 'stats'; hashes: string[] }
   | { type: 'avatars'; people: AvatarRequest[] }

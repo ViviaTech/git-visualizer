@@ -44,6 +44,8 @@ export class GraphPanel {
   private loading = false;
   /** What to do once the current load is done. A full load wins over a check. */
   private next: { keepView: boolean } | 'check' | null = null;
+  /** Who waits for that next full load. */
+  private waiting: (() => void)[] = [];
   /** The branches, tags and HEAD that are on the map now. */
   private shown: string | null = null;
   private ready = false;
@@ -166,12 +168,13 @@ export class GraphPanel {
     return this.repo.rootUri.fsPath;
   }
 
+  /** Done when the history was read, also when another load had to finish first. */
   private async load(keepView: boolean): Promise<void> {
     if (!this.ready) return;
     if (this.loading) {
       const waiting = this.next && this.next !== 'check' ? this.next.keepView : true;
       this.next = { keepView: keepView && waiting };
-      return;
+      return new Promise((done) => this.waiting.push(done));
     }
     this.loading = true;
     const { cwd } = this;
@@ -204,7 +207,11 @@ export class GraphPanel {
       const { next } = this;
       this.next = null;
       if (next === 'check') void this.loadIfChanged();
-      else if (next) void this.load(next.keepView);
+      else if (next) {
+        const { waiting } = this;
+        this.waiting = [];
+        void this.load(next.keepView).then(() => waiting.forEach((done) => done()));
+      }
     }
   }
 
@@ -251,6 +258,9 @@ export class GraphPanel {
         } catch {
           /* The person closed the sign-in. */
         }
+        break;
+      case 'fetch':
+        await this.fetchBranch(m.branch);
         break;
       case 'action':
         try {
@@ -338,6 +348,24 @@ export class GraphPanel {
     const info = await fetchPulls(remote, await this.githubToken());
     this.pulls = { key, at: Date.now(), info };
     this.post({ type: 'pulls', pulls: info });
+  }
+
+  /** Gets only this branch, also in clones that were set up to follow a single one. */
+  private async fetchBranch(branch: string): Promise<void> {
+    const { cwd, repo } = this;
+    const remote = (await this.githubRemote())?.name;
+    try {
+      if (!remote || !/^[^\s:*?^~\\[]+$/.test(branch)) throw new Error('Unknown branch');
+      await repo.fetch(remote, `+refs/heads/${branch}:refs/remotes/${remote}/${branch}`);
+    } catch (err) {
+      const said = (err as { stderr?: string }).stderr?.trim() || messageOf(err);
+      this.post({ type: 'fetched', branch, ok: false });
+      void vscode.window.showErrorMessage(`Couldn’t fetch ${branch}. ${said}`);
+      return;
+    }
+    if (cwd !== this.cwd) return;
+    await this.load(true);
+    this.post({ type: 'fetched', branch, ok: true, remotesOff: !isOn('showRemoteBranches') });
   }
 
   private async readPullCommits(numbers: number[]): Promise<Record<number, PullCommits>> {

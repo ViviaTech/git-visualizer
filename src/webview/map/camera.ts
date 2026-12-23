@@ -47,6 +47,10 @@ export class Camera implements View {
     this.ty = v.ty;
   }
 
+  get flying(): boolean {
+    return !!this.anim;
+  }
+
   stop(): void {
     this.anim = null;
   }

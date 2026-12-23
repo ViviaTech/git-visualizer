@@ -26,9 +26,44 @@ async function localBranches(gitPath: string, cwd: string): Promise<Set<string>>
   return new Set(out.split(/\r?\n/).filter(Boolean));
 }
 
-async function confirm(message: string, detail: string, button: string): Promise<boolean> {
-  const pick = await vscode.window.showWarningMessage(message, { modal: true, detail }, button);
-  return pick === button;
+/** Asks before doing something. Returns the button, or undefined when cancelled. */
+async function choose(message: string, detail: string, ...buttons: string[]): Promise<string | undefined> {
+  return vscode.window.showWarningMessage(message, { modal: true, detail }, ...buttons);
+}
+
+const confirm = async (message: string, detail: string, button: string): Promise<boolean> => (await choose(message, detail, button)) === button;
+
+/** Says beforehand what the merge will do, and does exactly that, whatever `merge.ff` is set to. */
+async function merge(gitPath: string, cwd: string, t: RefTarget, into: string): Promise<string | undefined> {
+  if (!SAFE.test(t.name)) throw new Error('Invalid branch name');
+  const git = (args: string[]) => runGit(gitPath, cwd, args);
+  const [ours, theirs] = (await git(['rev-list', '--left-right', '--count', `HEAD...${t.name}`])).trim().split(/\s+/).map(Number);
+  if (theirs === 0) {
+    void vscode.window.showInformationMessage(`${into} already has everything from ${t.name}. There is nothing to merge.`);
+    return undefined;
+  }
+  const FORWARD = `Move ${into} forward`;
+  const COMMIT = 'Create a merge commit';
+  const question = `Merge ${t.name} into ${into}?`;
+  const pick =
+    ours === 0
+      ? await choose(
+          question,
+          `${into} has no commits that ${t.name} doesn’t have, so git can just move it forward by ${theirs} ${theirs === 1 ? 'commit' : 'commits'} (a “fast-forward”). A merge commit isn’t needed, but it keeps the branch visible in the history.`,
+          FORWARD,
+          COMMIT,
+        )
+      : await choose(question, `Both have new commits, so this creates a merge commit on ${into}. If there are conflicts, you can fix them in Source Control.`, COMMIT);
+  if (!pick) return undefined;
+  try {
+    await git(['merge', '--no-edit', pick === FORWARD ? '--ff-only' : '--no-ff', t.name]);
+  } catch (err) {
+    const started = await git(['rev-parse', '--verify', '-q', 'MERGE_HEAD']).catch(() => '');
+    if (!started) throw new Error(`Couldn’t merge ${t.name}. Nothing was changed.\n${(err as Error).message}`);
+    void vscode.commands.executeCommand('workbench.view.scm');
+    throw new Error(`The merge of ${t.name} has conflicts. Fix them in Source Control, then commit.`);
+  }
+  return pick === FORWARD ? `Moved ${into} forward to ${t.name}` : `Merged ${t.name} into ${into}`;
 }
 
 /** Runs an action. Returns a short text for a toast, or undefined if nothing happened. */
@@ -71,19 +106,8 @@ export async function runAction(gitPath: string, cwd: string, a: GitAction, head
       return `Created tag ${name.trim()}`;
     }
 
-    case 'merge': {
-      if (!SAFE.test(a.target.name)) throw new Error('Invalid branch name');
-      const into = headBranch ?? 'HEAD';
-      const ok = await confirm(`Merge ${a.target.name} into ${into}?`, 'This creates a merge commit on your current branch. If there are conflicts, you can fix them in Source Control.', 'Merge');
-      if (!ok) return undefined;
-      try {
-        await git(['merge', '--no-edit', a.target.kind === 'commit' ? a.target.hash : a.target.name]);
-      } catch (err) {
-        void vscode.commands.executeCommand('workbench.view.scm');
-        throw new Error(`The merge stopped with conflicts or an error. Finish it in Source Control.\n${(err as Error).message}`);
-      }
-      return `Merged ${a.target.name} into ${into}`;
-    }
+    case 'merge':
+      return merge(gitPath, cwd, a.target, headBranch ?? 'HEAD');
 
     case 'deleteBranch': {
       if (!SAFE.test(a.name)) throw new Error('Invalid branch name');

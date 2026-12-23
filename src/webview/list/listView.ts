@@ -8,22 +8,24 @@
  * box, so the scrollbar and trackpad scrolling are the browser's own and
  * only the rows on screen are drawn.
  */
-import { computeListLayout, type ListLayout } from '../../core/listLayout';
+import { columnsBetween, computeListLayout, type ListLayout } from '../../core/listLayout';
 import type { AvatarRequest, GraphData, GraphRef } from '../../core/types';
-import { inkOn, readTheme, withAlpha, type Theme } from '../map/theme';
-import { initials, relTime } from '../ui/format';
+import { blend, inkOn, quietInk, quietPlate, readTheme, withAlpha, type Theme } from '../map/theme';
+import { initials, relTime, shortTime } from '../ui/format';
+import { changeBar, columnsFor, graphSize, shortCount, type Columns, type GraphSize } from './columns';
+import { ListRows, describeCommit, type Row as TextRow } from './rows';
 
 export const ROW_H = 30;
 const HEADER_H = 28;
-const COL_W = 22;
-const LABEL_W = 210;
-const DATE_W = 108;
-const CHG_W = 64;
 const R = 10;
 const TAG_H = 18;
 const ADD = '#2da44e';
 const DEL = '#e5484d';
 const HALF_YEAR = 182 * 86400;
+/** Rows a screen reader can reach above and below the ones on screen. */
+const MORE_ROWS = 6;
+/** The graph only gives room back this long after you stop scrolling, so the text stays still. */
+const SETTLE_MS = 220;
 
 export type ListTarget = { kind: 'commit'; index: number } | { kind: 'chain'; index: number };
 
@@ -94,9 +96,16 @@ export class ListView {
   private dpr = Math.min(window.devicePixelRatio || 1, 2);
   private theme: Theme = readTheme();
   private W = 0;
-  /** Width of the branch column: narrower when the tab is narrow. */
-  private LW = LABEL_W;
   private H = 0;
+  private columns: Columns = columnsFor(1000);
+  /** Room for the graph right now, on its way to what the rows on screen need. Null before the first frame. */
+  private graph: GraphSize | null = null;
+  private easedAt = 0;
+  private scrolledAt = 0;
+  private settleTimer = 0;
+  /** The same rows as text, for screen readers. */
+  private rows: ListRows;
+  private rowsTimer = 0;
   private state: ListState;
   private layout: ListLayout | null = null;
   private tagsAt = new Map<number, Tag[]>();
@@ -113,7 +122,7 @@ export class ListView {
     this.askedPeople.clear();
   }
   private needTimer = 0;
-  private dirty = true;
+  private stale = true;
   private raf = 0;
   private disposers: (() => void)[] = [];
 
@@ -127,10 +136,15 @@ export class ListView {
     this.scroller.className = 'list-scroll';
     this.canvas = document.createElement('canvas');
     this.canvas.className = 'list-canvas';
-    this.canvas.setAttribute('role', 'img');
-    this.canvas.setAttribute('aria-label', 'Commit list. Newest commits are at the top.');
+    this.canvas.setAttribute('aria-hidden', 'true');
     this.spacer = document.createElement('div');
-    this.scroller.append(this.canvas, this.spacer);
+    this.rows = new ListRows(
+      ROW_H,
+      (row) => (row < this.wip ? this.cb.onOpenChanges() : this.cb.onSelect(this.layout!.rows[row - this.wip])),
+      (row, x, y) => row >= this.wip && this.cb.onContext({ kind: 'commit', index: this.layout!.rows[row - this.wip] }, x, y),
+    );
+    this.rows.el.style.top = `${HEADER_H}px`;
+    this.scroller.append(this.canvas, this.spacer, this.rows.el);
     host.append(this.scroller);
     this.ctx = this.canvas.getContext('2d')!;
 
@@ -141,7 +155,10 @@ export class ListView {
       this.dirty = true;
     });
     mo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
-    const onScroll = () => (this.dirty = true);
+    const onScroll = () => {
+      this.scrolledAt = performance.now();
+      this.dirty = true;
+    };
     this.scroller.addEventListener('scroll', onScroll, { passive: true });
     this.disposers.push(
       () => ro.disconnect(),
@@ -152,25 +169,46 @@ export class ListView {
     this.bindInput();
     this.rebuild();
     this.resize();
-    const tick = () => {
-      if (this.dirty) this.draw();
-      this.raf = requestAnimationFrame(tick);
-    };
-    this.raf = requestAnimationFrame(tick);
+  }
+
+  /** Setting it asks for a frame. Without one to draw, nothing runs at all. */
+  private get dirty(): boolean {
+    return this.stale;
+  }
+  private set dirty(on: boolean) {
+    this.stale = on;
+    if (!on || this.raf) return;
+    this.raf = requestAnimationFrame((now) => {
+      this.raf = 0;
+      this.draw(now);
+    });
   }
 
   dispose(): void {
     cancelAnimationFrame(this.raf);
     clearTimeout(this.needTimer);
+    clearTimeout(this.settleTimer);
+    clearTimeout(this.rowsTimer);
     this.disposers.forEach((d) => d());
   }
 
   set(s: Partial<ListState>): void {
     const relayout = (s.data !== undefined && s.data !== this.state.data) || (s.hidden !== undefined && s.hidden !== this.state.hidden);
     const wipChanged = s.uncommitted !== undefined && (s.uncommitted > 0) !== (this.state.uncommitted > 0);
+    const hash = this.selectedHash;
     this.state = { ...this.state, ...s };
     if (relayout || wipChanged) this.rebuild();
+    // A screen reader reads the selected row as soon as it changes.
+    if (this.selectedHash !== hash) {
+      this.writeRows();
+      // The details that open may cover the row you clicked.
+      this.scrollToCommit(this.state.selected);
+    }
     this.dirty = true;
+  }
+
+  private get selectedHash(): string | undefined {
+    return this.state.data?.commits[this.state.selected]?.hash;
   }
 
   // --- Layout ------------------------------------------------------------------------
@@ -229,13 +267,17 @@ export class ListView {
   private resize(): void {
     // The scrollbar takes room on the right, so measure inside it.
     this.W = this.scroller.clientWidth || this.host.clientWidth;
-    this.LW = Math.round(Math.max(120, Math.min(LABEL_W, this.W * 0.24)));
+    this.columns = columnsFor(this.W);
+    this.graph = null;
+    const before = this.H;
     this.H = this.host.clientHeight;
     this.canvas.width = Math.round(this.W * this.dpr);
     this.canvas.height = Math.round(this.H * this.dpr);
     this.canvas.style.width = `${this.W}px`;
     this.canvas.style.height = `${this.H}px`;
     this.sizeSpacer();
+    const row = this.state.selected >= 0 && this.layout ? this.layout.rowOf[this.state.selected] : -1;
+    if (row >= 0 && this.rowY(row) < before && this.rowY(row) > HEADER_H) this.scrollToCommit(this.state.selected, false);
     this.dirty = true;
   }
 
@@ -251,13 +293,62 @@ export class ListView {
     return r;
   }
 
-  private graphWidth(): number {
-    const cols = this.layout?.columns ?? 1;
-    return Math.min(cols * COL_W + 18, Math.max(130, Math.round(this.W * 0.3)));
+  private get LW(): number {
+    return this.columns.label;
   }
 
   private colX(col: number): number {
-    return this.LW + 16 + col * COL_W;
+    return this.LW + 16 + col * this.graph!.gap;
+  }
+
+  /** Moves the graph's width towards what rows `first` to `last` need. */
+  private fitGraph(first: number, last: number, now: number): void {
+    const goal = graphSize(columnsBetween(this.layout!, first, last), this.W, this.columns);
+    const g = this.graph;
+    const near = g && Math.abs(goal.width - g.width) < 0.5 && Math.abs(goal.gap - g.gap) < 0.1;
+    if (!g || near || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      this.graph = goal;
+      this.easedAt = 0;
+      return;
+    }
+    const wait = this.scrolledAt + SETTLE_MS - performance.now();
+    if (goal.width < g.width && wait > 0) {
+      clearTimeout(this.settleTimer);
+      this.settleTimer = window.setTimeout(() => (this.dirty = true), wait + 10);
+      this.easedAt = 0;
+      return;
+    }
+    const dt = this.easedAt ? Math.min(50, now - this.easedAt) : 16;
+    this.easedAt = now;
+    const part = 1 - Math.exp(-dt / 55);
+    this.graph = { width: g.width + (goal.width - g.width) * part, gap: g.gap + (goal.gap - g.gap) * part };
+    this.dirty = true;
+  }
+
+  /** Writes the rows on screen, and the selected one, as text for screen readers. */
+  private writeRows(): void {
+    clearTimeout(this.rowsTimer);
+    this.rowsTimer = 0;
+    const { data: d, selected, stats, pulls, uncommitted } = this.state;
+    const l = this.layout;
+    if (!d || !l) return;
+    const top = Math.floor(this.scroller.scrollTop / ROW_H) - this.wip;
+    const first = Math.max(-this.wip, top - MORE_ROWS);
+    const last = Math.min(l.rows.length - 1, top + Math.ceil(this.H / ROW_H) + MORE_ROWS);
+    const at = selected >= 0 ? l.rowOf[selected] : -1;
+    const list: TextRow[] = [];
+    const add = (r: number) => {
+      const i = l.rows[r];
+      const text =
+        r < 0
+          ? `${uncommitted} uncommitted ${uncommitted === 1 ? 'change' : 'changes'}. Opens Source Control`
+          : describeCommit(d, i, { stats: stats.get(d.commits[i].hash), pull: pulls.get(d.commits[i].chain) });
+      list.push({ row: r + this.wip, text, selected: i !== undefined && i === selected });
+    };
+    if (at >= 0 && at < first) add(at);
+    for (let r = first; r <= last; r++) add(r);
+    if (at > last) add(at);
+    this.rows.show(list, this.rowCount);
   }
 
   // --- Scrolling ------------------------------------------------------------------------
@@ -280,8 +371,13 @@ export class ListView {
   neighbour(from: number, delta: number): number {
     const l = this.layout;
     if (!l || !l.rows.length) return -1;
-    const r = from >= 0 && l.rowOf[from] >= 0 ? l.rowOf[from] + delta : 0;
+    const r = (from >= 0 ? l.rowOf[from] : -1) + delta;
     return l.rows[Math.max(0, Math.min(l.rows.length - 1, r))];
+  }
+
+  /** Rows that fit on screen, for Page Up and Page Down. */
+  get page(): number {
+    return Math.max(1, Math.floor((this.H - HEADER_H) / ROW_H) - 1);
   }
 
   // --- Input ---------------------------------------------------------------------------------
@@ -348,13 +444,18 @@ export class ListView {
 
   // --- Drawing -------------------------------------------------------------------------------
 
+  /** Merged branches step back: faded lines and dots, and quieter text that is still easy to read. */
+  private isQuiet(i: number): boolean {
+    const ch = this.state.data!.chains[i];
+    return this.state.dimMerged && ch.merged && !ch.isMain;
+  }
+
   private chainAlpha(i: number): number {
     const s = this.state;
-    const ch = s.data!.chains[i];
     let a = 1;
     if (s.focus >= 0) a = i === s.focus ? 1 : 0.18;
     else if (this.hoverChain >= 0) a = i === this.hoverChain ? 1 : 0.4;
-    else if (s.dimMerged && ch.merged && !ch.isMain) a = 0.5;
+    else if (this.isQuiet(i)) a = 0.5;
     if (s.chainMask && !s.chainMask[i]) a *= 0.35;
     return a;
   }
@@ -363,6 +464,14 @@ export class ListView {
     const s = this.state;
     const a = this.chainAlpha(s.data!.commits[i].chain);
     return s.authorMask && !s.authorMask[i] ? Math.min(a, 0.28) : a;
+  }
+
+  /** For words: only what you filtered out yourself fades. */
+  private textAlpha(i: number): number {
+    const s = this.state;
+    const { chain } = s.data!.commits[i];
+    const out = (s.focus >= 0 && chain !== s.focus) || (s.authorMask && !s.authorMask[i]);
+    return out ? 0.42 : 1;
   }
 
   private image(url: string): HTMLImageElement | null {
@@ -379,8 +488,8 @@ export class ListView {
     return img.complete && img.naturalWidth > 0 ? img : null;
   }
 
-  private draw(): void {
-    this.dirty = false;
+  private draw(now: number): void {
+    this.stale = false;
     const ctx = this.ctx;
     const t = this.theme;
     const s = this.state;
@@ -392,23 +501,18 @@ export class ListView {
     if (!d || !l) return;
 
     const W = this.W;
-    // When the tab is narrow, the message keeps its room: the change bar goes
-    // first, then the date narrows, then the graph.
-    const MIN_MSG = 170;
-    let graphW = this.graphWidth();
-    let chgW = CHG_W;
-    let dateW = DATE_W;
-    const room = () => W - this.LW - graphW - chgW - dateW;
-    if (room() < MIN_MSG) chgW = 0;
-    if (room() < MIN_MSG) dateW = 82;
-    if (room() < MIN_MSG) graphW = Math.max(56, graphW - (MIN_MSG - room()));
+    const { changes: chgW, date: dateW, count, shortDate } = this.columns;
+    const scroll = this.scroller.scrollTop;
+    const r0 = Math.max(-this.wip, Math.floor((scroll - ROW_H) / ROW_H) - this.wip);
+    const r1 = Math.min(l.rows.length - 1, Math.ceil((scroll + this.H) / ROW_H) - this.wip);
+    // Only the rows that really show decide how wide the graph is.
+    const top = Math.floor(scroll / ROW_H) - this.wip;
+    this.fitGraph(Math.max(0, top), Math.min(r1, top + Math.ceil((this.H - HEADER_H) / ROW_H)), now);
+    const graphW = this.graph!.width;
     const msgX = this.LW + graphW + 6;
     const dateX = W - 12;
     const chgX = W - dateW - chgW;
     const msgEnd = chgW ? chgX - 12 : chgX;
-    const scroll = this.scroller.scrollTop;
-    const r0 = Math.max(-this.wip, Math.floor((scroll - ROW_H) / ROW_H) - this.wip);
-    const r1 = Math.min(l.rows.length - 1, Math.ceil((scroll + this.H) / ROW_H) - this.wip);
     const font = t.font;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
@@ -552,9 +656,10 @@ export class ListView {
     const seenPeople = new Set<string>();
     for (const row of rows) {
       const c = d.commits[row.i];
-      const col = s.colors[c.chain];
       const a = this.commitAlpha(row.i);
-      ctx.globalAlpha = a;
+      // Solid, so the lines behind don't show through and the initials know what they are on.
+      const col = blend(s.colors[c.chain], t.bg, a);
+      ctx.globalAlpha = 1;
       if (c.parents.length > 1) {
         ctx.beginPath();
         ctx.arc(row.x, row.y, 5, 0, Math.PI * 2);
@@ -581,7 +686,10 @@ export class ListView {
           ctx.save();
           ctx.beginPath();
           ctx.arc(row.x, row.y, R, 0, Math.PI * 2);
+          ctx.fillStyle = t.bg;
+          ctx.fill();
           ctx.clip();
+          ctx.globalAlpha = a;
           ctx.drawImage(img, row.x - R, row.y - R, R * 2, R * 2);
           ctx.restore();
           ctx.beginPath();
@@ -596,6 +704,7 @@ export class ListView {
           ctx.fill();
           ctx.font = `700 8.5px ${font}`;
           ctx.fillStyle = inkOn(col);
+          ctx.globalAlpha = 0.4 + 0.6 * a;
           ctx.textAlign = 'center';
           ctx.fillText(initials(c.author), row.x, row.y + 0.5);
           ctx.textAlign = 'left';
@@ -620,13 +729,16 @@ export class ListView {
       const col = s.colors[tag.chain];
       const head = tag.text === d.headBranch && row.i === d.head;
       const y = row.y - TAG_H / 2;
-      ctx.globalAlpha = this.commitAlpha(row.i) * (tag.kind === 'merged' ? 0.6 : 1);
+      const quiet = this.isQuiet(tag.chain) && !head;
+      // An outline: tags, and branches that are done or no longer exist.
+      const outlined = quiet || tag.kind === 'tag' || tag.kind === 'merged';
+      ctx.globalAlpha = this.textAlpha(row.i);
       roundRect(ctx, x, y, w, TAG_H, 3);
-      if (tag.kind === 'tag') {
-        ctx.fillStyle = t.bg;
+      if (outlined) {
+        ctx.fillStyle = tag.kind === 'tag' ? t.bg : quietPlate(col, t);
         ctx.fill();
         ctx.lineWidth = 1.2;
-        ctx.strokeStyle = col;
+        ctx.strokeStyle = quiet ? withAlpha(col, 0.55) : col;
         ctx.stroke();
       } else {
         ctx.fillStyle = col;
@@ -637,7 +749,7 @@ export class ListView {
         ctx.strokeStyle = t.fg;
         ctx.stroke();
       }
-      const ink = tag.kind === 'tag' ? t.fg : inkOn(col);
+      const ink = quiet ? quietInk(t) : outlined ? t.fg : inkOn(col);
       ctx.font = `600 11px ${font}`;
       ctx.fillStyle = ink;
       let tx = x + 7;
@@ -659,7 +771,7 @@ export class ListView {
       const pr = tag.kind === 'branch' || tag.kind === 'remote' ? s.pulls.get(tag.chain) : undefined;
       let left = x;
       if (more) {
-        ctx.globalAlpha = this.commitAlpha(row.i);
+        ctx.globalAlpha = this.textAlpha(row.i);
         ctx.font = `600 10px ${font}`;
         const mw = 22;
         left = x - mw - 4;
@@ -672,7 +784,7 @@ export class ListView {
         ctx.textAlign = 'left';
       }
       if (pr) {
-        ctx.globalAlpha = this.commitAlpha(row.i);
+        ctx.globalAlpha = this.textAlpha(row.i);
         ctx.font = `600 11px ${font}`;
         ctx.fillStyle = t.dark ? '#3fd16a' : '#1a7f37';
         ctx.textAlign = 'right';
@@ -692,35 +804,42 @@ export class ListView {
       roundRect(ctx, msgX, row.y - 9, 3, 18, 1.5);
       ctx.fill();
       ctx.font = `${row.i === d.head ? 600 : 400} 12.5px ${font}`;
-      ctx.fillStyle = c.parents.length > 1 ? t.muted : t.fg;
+      ctx.globalAlpha = this.textAlpha(row.i);
+      ctx.fillStyle = c.parents.length > 1 || (this.isQuiet(c.chain) && s.focus !== c.chain) ? t.muted : t.fg;
       ctx.fillText(fit(ctx, c.subject || '(no message)', msgEnd - msgX - 12), msgX + 12, row.y + 0.5);
 
       const st = s.stats.get(c.hash);
       if (st && chgW) {
         const [add, del] = st;
-        const bw = CHG_W - 16;
-        const bx = chgX;
-        roundRect(ctx, bx, row.y - 3, bw, 6, 3);
-        ctx.fillStyle = t.dark ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.08)';
-        ctx.fill();
-        const total = add + del;
-        if (total > 0) {
-          ctx.save();
-          roundRect(ctx, bx, row.y - 3, bw, 6, 3);
-          ctx.clip();
-          const aw = Math.round((add / total) * bw);
-          ctx.fillStyle = ADD;
-          ctx.fillRect(bx, row.y - 3, aw, 6);
-          ctx.fillStyle = DEL;
-          ctx.fillRect(bx + aw, row.y - 3, bw - aw, 6);
-          ctx.restore();
+        const bw = count ? 46 : 44;
+        const bx = count ? chgX + 40 : chgX;
+        if (count) {
+          ctx.font = `11px ${font}`;
+          ctx.fillStyle = t.muted;
+          ctx.textAlign = 'right';
+          ctx.fillText(shortCount(add + del), chgX + 32, row.y + 0.5);
+          ctx.textAlign = 'left';
         }
+        ctx.globalAlpha = a;
+        ctx.save();
+        roundRect(ctx, bx, row.y - 3, bw, 6, 3);
+        ctx.fillStyle = t.dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.07)';
+        ctx.fill();
+        const [green, red] = changeBar(add, del, bw);
+        roundRect(ctx, bx, row.y - 3, green + red, 6, 3);
+        ctx.clip();
+        ctx.fillStyle = ADD;
+        ctx.fillRect(bx, row.y - 3, green, 6);
+        ctx.fillStyle = DEL;
+        ctx.fillRect(bx + green, row.y - 3, red, 6);
+        ctx.restore();
+        ctx.globalAlpha = this.textAlpha(row.i);
       } else if (!this.askedStats.has(c.hash)) needStats.push(c.hash);
 
       ctx.font = `12px ${font}`;
       ctx.fillStyle = t.muted;
       ctx.textAlign = 'right';
-      ctx.fillText(listDate(c.time), dateX, row.y + 0.5);
+      ctx.fillText(shortDate ? shortTime(c.time) : listDate(c.time), dateX, row.y + 0.5);
       ctx.textAlign = 'left';
     }
 
@@ -756,6 +875,10 @@ export class ListView {
     ctx.fillText('Graph', this.LW + 8, HEADER_H / 2);
     ctx.fillText('Commit message', msgX + 12, HEADER_H / 2);
     if (chgW) ctx.fillText('Changes', chgX, HEADER_H / 2);
+
+    // The text for screen readers follows, a moment after scrolling stops.
+    clearTimeout(this.rowsTimer);
+    this.rowsTimer = window.setTimeout(() => this.writeRows(), 120);
 
     // Ask for what's missing, a moment after scrolling stops.
     if (needStats.length || want.length) {

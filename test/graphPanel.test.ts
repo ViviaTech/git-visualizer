@@ -10,6 +10,7 @@ const fake = vi.hoisted(() => ({
   toHost: (_: unknown) => {},
   closePanel: () => {},
   configChanged: (_: unknown) => {},
+  errors: [] as string[],
 }));
 vi.mock('vscode', () => {
   const nothing = { dispose() {} };
@@ -26,6 +27,7 @@ vi.mock('vscode', () => {
       },
     },
     window: {
+      showErrorMessage: (text: string) => Promise.resolve(void fake.errors.push(text)),
       createWebviewPanel: () => ({
         webview: {
           cspSource: 'x',
@@ -68,6 +70,7 @@ const memento = () => {
 };
 let context: { extensionUri: string; globalState: ReturnType<typeof memento>; workspaceState: ReturnType<typeof memento> };
 let repoChanged = () => {};
+let fetchBranch = (_remote: string, _ref: string): Promise<void> => Promise.resolve();
 const open = (path = '/repo') => {
   const list: unknown[] = [];
   const state = {
@@ -79,7 +82,7 @@ const open = (path = '/repo') => {
       return { dispose() {} };
     },
   };
-  GraphPanel.show(context as never, { git: { path: 'git' } } as never, { rootUri: { fsPath: path, toString: () => path }, state } as never);
+  GraphPanel.show(context as never, { git: { path: 'git' } } as never, { rootUri: { fsPath: path, toString: () => path }, state, fetch: (remote: string, ref: string) => fetchBranch(remote, ref) } as never);
 };
 const send = (m: WebviewMessage) => fake.toHost(m);
 const settle = () => vi.advanceTimersByTimeAsync(700);
@@ -89,7 +92,7 @@ const savedInPage = () => JSON.parse(/data-settings="([^"]*)"/.exec(fake.html)![
 beforeEach(() => {
   vi.useFakeTimers();
   fake.closePanel();
-  Object.assign(fake, { config: { showPullRequests: false }, posted: [] });
+  Object.assign(fake, { config: { showPullRequests: false }, posted: [], errors: [] });
   Object.assign(git, { head: 'aaaaaaa', loads: 0, fail: false });
   context = { extensionUri: '/ext', globalState: memento(), workspaceState: memento() };
   vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new Error('offline'))));
@@ -164,5 +167,41 @@ describe('GraphPanel', () => {
     send({ type: 'avatars', people });
     await settle();
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('fetches the branch of a pull request, and says so once the history has it', async () => {
+    fake.config = { showPullRequests: true };
+    const pr = { number: 5, title: 't', html_url: 'u', head: { ref: 'feat/x', repo: { full_name: 'o/r' } } };
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve([pr]) })));
+    const asked: string[][] = [];
+    fetchBranch = (...args) => {
+      asked.push(args);
+      git.head = 'ccccccc';
+      // VS Code notices the new branch too, and the map must not load twice at once.
+      repoChanged();
+      return Promise.resolve();
+    };
+    open();
+    send({ type: 'ready' });
+    await settle();
+    // A load is still running when the branch arrives.
+    send({ type: 'refresh' });
+    send({ type: 'fetch', branch: 'feat/x' });
+    await settle();
+    expect(asked).toEqual([['origin', '+refs/heads/feat/x:refs/remotes/origin/feat/x']]);
+    const kinds = fake.posted.map((m) => (m as HostMessage).type);
+    expect(got('fetched')).toEqual([{ type: 'fetched', branch: 'feat/x', ok: true, remotesOff: false }]);
+    expect(kinds.lastIndexOf('repo')).toBeLessThan(kinds.indexOf('fetched'));
+    expect(got('repo').at(-1)!.payload.snapshot.head).toBe('ccccccc');
+
+    fetchBranch = () => Promise.reject(Object.assign(new Error('Git error'), { stderr: 'no network\n' }));
+    send({ type: 'fetch', branch: 'feat/x' });
+    await settle();
+    // Not a branch name: it never gets to git.
+    send({ type: 'fetch', branch: 'x:refs/heads/main' });
+    await settle();
+    expect(got('fetched').slice(1).map((m) => m.ok)).toEqual([false, false]);
+    expect(fake.errors).toEqual(['Couldn’t fetch feat/x. no network', 'Couldn’t fetch x:refs/heads/main. Unknown branch']);
+    fetchBranch = () => Promise.resolve();
   });
 });

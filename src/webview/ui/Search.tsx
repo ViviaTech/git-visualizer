@@ -84,6 +84,7 @@ export function Search({ data, colors, focusKey, onPickChain, onPickCommit }: Pr
       <input
         ref={input}
         type="text"
+        title="Search (/)"
         placeholder="Search branches, commits, authors or hashes"
         aria-label="Search branches, commits, authors or hashes"
         role="combobox"

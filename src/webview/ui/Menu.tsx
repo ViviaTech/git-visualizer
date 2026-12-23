@@ -36,9 +36,23 @@ function useDismiss(ref: { current: HTMLElement | null }, onClose: () => void) {
   }, [onClose]);
 }
 
+/** When a menu closes, the keyboard goes back to where it was. */
+function useReturnFocus(ref: { current: HTMLElement | null }) {
+  // While rendering for the first time, the menu hasn't taken the focus yet.
+  const [before] = useState(() => document.activeElement as HTMLElement | null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    return () => {
+      const now = document.activeElement;
+      if (before?.isConnected && (!now || now === document.body || el?.contains(now))) before.focus({ preventScroll: true });
+    };
+  }, []);
+}
+
 export function ContextMenu({ x, y, title, items, onClose }: { x: number; y: number; title?: string; items: MenuItem[]; onClose(): void }) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ x, y });
+  useReturnFocus(ref);
   useDismiss(ref, onClose);
 
   // Keep the menu on screen, and put keyboard focus on its first item.

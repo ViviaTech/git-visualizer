@@ -82,9 +82,36 @@ export function withAlpha(hex: string, a: number): string {
   return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
 }
 
-/** Black or white, whichever reads better on a "#rrggbb" background. */
-export function inkOn(hex: string): string {
-  const n = parseInt(hex.slice(1), 16);
-  const lum = (0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
-  return lum > 0.62 ? '#111111' : '#ffffff';
+/** [r, g, b] of "#rrggbb" or "rgb(r, g, b)". */
+function channels(color: string): number[] {
+  if (color.startsWith('#')) {
+    const n = parseInt(color.slice(1), 16);
+    return [n >> 16, (n >> 8) & 255, n & 255];
+  }
+  return (/([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/.exec(color) ?? [0, 0, 0, 0]).slice(1, 4).map(Number);
+}
+
+/** The solid "#rrggbb" that `color` at strength `a` gives over a background. */
+export function blend(color: string, bg: string, a: number): string {
+  const over = channels(bg);
+  return '#' + channels(color).map((v, i) => Math.round(v * a + over[i] * (1 - a)).toString(16).padStart(2, '0')).join('');
+}
+
+/** How well one colour reads on another, from 1 (not at all) to 21, as WCAG measures it. */
+export function contrast(a: string, b: string): number {
+  const light = (color: string) => {
+    const [r, g, bl] = channels(color).map((v) => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * bl + 0.05;
+  };
+  const [x, y] = [light(a), light(b)];
+  return Math.max(x, y) / Math.min(x, y);
+}
+
+/** A branch that is done: its name on a hint of its colour. Quieter than the others, but easy to read. */
+export const quietPlate = (color: string, t: Pick<Theme, 'bg'>): string => blend(color, t.bg, 0.1);
+export const quietInk = (t: Pick<Theme, 'fg' | 'muted'>): string => blend(t.fg, t.muted, 0.35);
+
+/** Text for a solid background: white on strong colours, or near-black where white would be hard to read. */
+export function inkOn(color: string): string {
+  return contrast('#ffffff', color) >= 3 ? '#ffffff' : '#111111';
 }

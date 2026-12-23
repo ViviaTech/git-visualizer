@@ -7,7 +7,7 @@
  */
 import type { Camera } from './camera';
 import { COL_W, LANE_H, type Model } from './model';
-import { withAlpha, type Theme } from './theme';
+import { inkOn, quietInk, quietPlate, withAlpha, type Theme } from './theme';
 
 export const TIMELINE_H = 30;
 const LABEL_H = 20;
@@ -53,8 +53,6 @@ export interface FrameState {
   uncommitted: number;
   hoverStub: Stub | null;
   axisActive: boolean;
-  now: number;
-  reducedMotion: boolean;
   /** Screen areas covered by controls, where labels must not go. */
   reserved: Rect[];
 }
@@ -63,7 +61,8 @@ export interface FrameResult {
   labels: LabelHit[];
   stubs: Stub[];
   shown: number;
-  headVisible: boolean;
+  /** Where to put the glow around HEAD, when it is on screen. */
+  head: { x: number; y: number; r: number; color: string } | null;
   level: 'lines' | 'commits' | 'messages';
   /** Where the "uncommitted changes" marker was drawn, for clicks. */
   work: Rect | null;
@@ -149,7 +148,7 @@ export function drawFrame(ctx: CanvasRenderingContext2D, W: number, H: number, c
   const ky = cam.ky;
   const sx = (x: number) => x * kx + cam.tx;
   const sy = (y: number) => y * ky + cam.ty;
-  const result: FrameResult = { labels: [], stubs: [], shown: 0, headVisible: false, level: 'lines', work: null };
+  const result: FrameResult = { labels: [], stubs: [], shown: 0, head: null, level: 'lines', work: null };
 
   ctx.clearRect(0, 0, W, H);
   if (data.commits.length === 0) return result;
@@ -381,7 +380,8 @@ export function drawFrame(ctx: CanvasRenderingContext2D, W: number, H: number, c
     const hx = sx(X(hc.gen));
     const hy = sy(Y(laneOf[data.head]));
     if (hx > -40 && hx < W + 40 && hy > TIMELINE_H - 20 && hy < H + 20) {
-      result.headVisible = true;
+      // The glow itself is an element behind the canvas, so it can pulse without drawing the map again.
+      result.head = { x: hx, y: hy, r: r + 7, color: col };
       if (s.uncommitted > 0) {
         const wx = hx - Math.max(26, COL_W * kx);
         ctx.globalAlpha = 1;
@@ -415,12 +415,7 @@ export function drawFrame(ctx: CanvasRenderingContext2D, W: number, H: number, c
         placer.add(box);
         result.work = { x: Math.min(box.x, wx - r - 4), y: box.y, w: Math.max(w, 2 * r + 8), h: hy + r + 4 - box.y };
       }
-      const pulse = s.reducedMotion ? 0 : Math.sin(s.now / 380) * 0.12;
       ctx.globalAlpha = 1;
-      ctx.beginPath();
-      ctx.arc(hx, hy, (r + 7) * (1 + pulse), 0, Math.PI * 2);
-      ctx.fillStyle = withAlpha(col, 0.18);
-      ctx.fill();
       ctx.beginPath();
       ctx.arc(hx, hy, r + 2.5, 0, Math.PI * 2);
       ctx.fillStyle = col;
@@ -492,14 +487,15 @@ export function drawFrame(ctx: CanvasRenderingContext2D, W: number, H: number, c
     result.labels.push({ box, chain: i });
     result.shown++;
 
-    const a = alpha(i) * (pinned ? 0.85 : 1);
     const col = colors[i];
-    ctx.globalAlpha = a;
+    // The line of a merged branch is faded, but its name must stay readable, so only the plate steps back.
+    const quiet = dim < 0 && alpha(i) < 1;
+    ctx.globalAlpha = quiet ? 1 : alpha(i) * (pinned ? 0.85 : 1);
     roundRect(ctx, x, ly, w, LABEL_H, 6);
     ctx.fillStyle = isHead ? col : theme.bg;
     ctx.fill();
     if (!isHead) {
-      ctx.fillStyle = withAlpha(col, i === s.focus ? 0.28 : 0.16);
+      ctx.fillStyle = quiet ? quietPlate(col, theme) : withAlpha(col, i === s.focus ? 0.28 : 0.16);
       ctx.fill();
       if (i === s.focus || i === s.hoverChain) {
         ctx.lineWidth = 1;
@@ -510,14 +506,13 @@ export function drawFrame(ctx: CanvasRenderingContext2D, W: number, H: number, c
     ctx.textBaseline = 'middle';
     const mid = ly + LABEL_H / 2 + 0.5;
     if (isHead) {
-      ctx.fillStyle = '#fff';
+      ctx.fillStyle = inkOn(col);
       ctx.fillText(truncate(ctx, text, w - 56 - prSpace), x + 10, mid);
       ctx.font = `600 9.5px ${font}`;
-      ctx.fillStyle = 'rgba(255,255,255,0.85)';
       ctx.fillText('HEAD', x + w - 38, mid);
       if (pr) drawPill(x + w - 42 - prW, true);
     } else {
-      ctx.fillStyle = col;
+      ctx.fillStyle = quiet ? withAlpha(col, 0.6) : col;
       if (pinned) {
         ctx.fillText('‹', x + 6, mid);
       } else {
@@ -525,17 +520,17 @@ export function drawFrame(ctx: CanvasRenderingContext2D, W: number, H: number, c
         ctx.arc(x + 10, ly + LABEL_H / 2, 3, 0, Math.PI * 2);
         ctx.fill();
       }
-      ctx.fillStyle = theme.fg;
+      ctx.fillStyle = quiet ? quietInk(theme) : theme.fg;
       ctx.fillText(truncate(ctx, text, w - 26 - prSpace), x + 18, mid);
       if (pr) drawPill(x + w - 5 - prW, false);
     }
 
     function drawPill(px: number, onHead: boolean) {
       roundRect(ctx, px, ly + 3.5, prW, LABEL_H - 7, (LABEL_H - 7) / 2);
-      ctx.fillStyle = onHead ? 'rgba(255,255,255,0.22)' : withAlpha(theme.dark ? '#3fb950' : '#1a7f37', 0.18);
+      ctx.fillStyle = onHead ? withAlpha(inkOn(colors[i]), 0.2) : withAlpha(theme.dark ? '#3fb950' : '#1a7f37', 0.18);
       ctx.fill();
       ctx.font = `600 10px ${font}`;
-      ctx.fillStyle = onHead ? '#fff' : theme.dark ? '#56d364' : '#1a7f37';
+      ctx.fillStyle = onHead ? inkOn(colors[i]) : theme.dark ? '#56d364' : '#1a7f37';
       ctx.fillText(prText, px + 5, mid);
       ctx.font = `500 11.5px ${font}`;
     }

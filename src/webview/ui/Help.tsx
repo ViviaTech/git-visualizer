@@ -17,6 +17,7 @@ const KEYS: [string, string][] = [
   ['Arrow keys', 'Move'],
   ['V', 'Next view: list, map, galaxy'],
   ['↑ / ↓ (list)', 'Previous / next commit'],
+  ['Page Up / Page Down, Home / End (list)', 'Jump a screen, or to the newest / oldest commit'],
   ['B', 'Show or hide the branch list'],
   ['A', 'Show commits by one person'],
   ['Esc', 'Stop comparing, close panels, clear focus and filters'],
