@@ -1,8 +1,9 @@
 /**
  * The list view: one commit per row, newest at the top. Branch names on the
  * left, joined by a line to the tip of their branch; the graph with each
- * author's photo as the commit dot; then the message, a green/red bar of
- * lines added and removed, and the date.
+ * author's photo as the commit dot; then a card per day (or week, month...)
+ * with the message, the author, a green/red bar of lines added and removed,
+ * and the time. The heading of a card stays on top while you scroll past it.
  *
  * Everything is drawn on one canvas that sticks to the top of a scrolling
  * box, so the scrollbar and trackpad scrolling are the browser's own and
@@ -10,22 +11,42 @@
  */
 import { columnsBetween, computeListLayout, type ListLayout } from '../../core/listLayout';
 import type { AvatarRequest, GraphData, GraphRef } from '../../core/types';
-import { blend, inkOn, quietInk, quietPlate, readTheme, withAlpha, type Theme } from '../map/theme';
-import { initials, relTime, shortTime } from '../ui/format';
+import { blend, inkOn, openPlate, quietInk, quietPlate, readTheme, withAlpha, type Theme } from '../map/theme';
+import { avatarHue, fullDate, initials, plural, relTime } from '../ui/format';
+import { RowActions } from './actions';
+import { Backdrop } from './backdrop';
 import { changeBar, columnsFor, graphSize, shortCount, type Columns, type GraphSize } from './columns';
+import { groupRows, rowDate, type DateGroup, type DateGroups } from './groups';
 import { ListRows, describeCommit, type Row as TextRow } from './rows';
 
-export const ROW_H = 30;
-const HEADER_H = 28;
+const ROW_H = 30;
+/** The heading of a card. The stylesheet has the same number. */
+const HEAD_H = 34;
+/** Space above the first card, between cards, and under the last row of a card. */
+const GAP = 10;
+const CARD_PAD = 4;
+/** Room at the end for a line about where the history starts. */
+const FOOT_H = 64;
+/** From the graph to the cards, and from the cards to the right edge. */
+const CARD_LEFT = 8;
+const CARD_RIGHT = 10;
+/** From the edge of a card to its text. */
+const TEXT = 24;
 const R = 10;
-const TAG_H = 18;
+const TAG_H = 20;
 const ADD = '#2da44e';
 const DEL = '#e5484d';
-const HALF_YEAR = 182 * 86400;
+/** Faces next to a heading. */
+const FACES = 5;
+/** Text that covers other rows waits until you mean it. */
+const TIP_MS = 350;
 /** Rows a screen reader can reach above and below the ones on screen. */
 const MORE_ROWS = 6;
 /** The graph only gives room back this long after you stop scrolling, so the text stays still. */
 const SETTLE_MS = 220;
+
+/** What the mouse is on, for the text next to it. */
+export type ListHover = { kind: 'commit' | 'branch'; index: number } | { kind: 'note'; title: string; meta: string };
 
 export type ListTarget = { kind: 'commit'; index: number } | { kind: 'chain'; index: number };
 
@@ -35,6 +56,8 @@ export interface ListCallbacks {
   onFocus(chain: number): void;
   onContext(target: ListTarget, x: number, y: number): void;
   onOpenChanges(): void;
+  onCopy(commit: number): void;
+  onHover(h: (ListHover & { x: number; y: number }) | null): void;
   /** Rows on screen whose line counts or photos aren't known yet. */
   onNeed(hashes: string[], people: AvatarRequest[]): void;
 }
@@ -65,11 +88,65 @@ interface Tag {
   kind: GraphRef['kind'] | 'merged';
 }
 
-/** "3 hours ago" for the last six months, then "28 Jun 2019". */
-export function listDate(unix: number): string {
-  if (Date.now() / 1000 - unix < HALF_YEAR) return relTime(unix);
-  return new Date(unix * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+interface Person {
+  key: string;
+  name: string;
+  email: string;
+  hash: string;
+  count: number;
 }
+
+/** A date heading with its rows, and where they are from the top of the list. */
+interface Card extends DateGroup {
+  top: number;
+  bottom: number;
+  /** Who made these commits, most first. Found when the card first shows. */
+  people?: Person[];
+}
+
+/** A row on screen: its commit, and the middle of its dot. */
+interface RowAt {
+  r: number;
+  i: number;
+  y: number;
+  x: number;
+  tags: Tag[];
+}
+
+/** Everything the parts of one frame share. */
+interface Frame {
+  d: GraphData;
+  l: ListLayout;
+  rows: RowAt[];
+  /** First and last row that shows. The first may be -1, for uncommitted changes. */
+  r0: number;
+  r1: number;
+  cards: Card[];
+  graphW: number;
+  cardX: number;
+  cardR: number;
+  /** Where the message has to stop. */
+  msgEnd: number;
+  /** Rows slide under the heading that stays on top. This is its bottom. */
+  under: number;
+  /** The solid colour closest to what is behind the graph. */
+  ground: string;
+  /** Photos to ask for. */
+  want: Map<string, AvatarRequest>;
+  needStats: string[];
+}
+
+interface Box {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+const inside = (b: Box, x: number, y: number) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
+
+/** "fix(list): keep the dates (#12)" in its three parts. The middle one is what you read. */
+const SUBJECT = /^((?:[a-z]+)(?:\([^)]*\))?!?:\s+)?(.*?)(\s+\(#\d+\))?$/i;
 
 function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
   ctx.beginPath();
@@ -112,9 +189,24 @@ export class ListView {
   private layout: ListLayout | null = null;
   private tagsAt = new Map<number, Tag[]>();
   private wip = 0;
+  private dates: DateGroups | null = null;
+  private cards: Card[] = [];
+  /** Where each row starts, from the top of the list. The first one may be the uncommitted changes. */
+  private tops = new Float64Array(0);
+  private total = 0;
+  /** Room for the longest branch name. */
+  private names = Infinity;
+  private backdrop = new Backdrop();
+  /** The CSS background it has now. */
+  private behind = '';
+  private actions: RowActions;
   private hoverRow = -2;
   private hoverChain = -1;
-  private labelHits: { x: number; y: number; w: number; h: number; chain: number }[] = [];
+  private pointer: { x: number; y: number } | null = null;
+  private labelHits: (Box & { chain: number })[] = [];
+  private tipHits: (Box & { tip: ListHover })[] = [];
+  private tipTimer = 0;
+  private tipKey = '';
   private images = new Map<string, HTMLImageElement>();
   private askedStats = new Set<string>();
   private askedPeople = new Set<string>();
@@ -142,11 +234,16 @@ export class ListView {
     this.spacer = document.createElement('div');
     this.rows = new ListRows(
       ROW_H,
+      (row) => this.tops[row],
       (row) => (row < this.wip ? this.cb.onOpenChanges() : this.cb.onSelect(this.layout!.rows[row - this.wip])),
       (row, x, y) => row >= this.wip && this.cb.onContext({ kind: 'commit', index: this.layout!.rows[row - this.wip] }, x, y),
     );
-    this.rows.el.style.top = `${HEADER_H}px`;
-    this.scroller.append(this.canvas, this.spacer, this.rows.el);
+    this.actions = new RowActions({
+      onCopy: (i) => this.cb.onCopy(i),
+      onCompare: (i) => this.cb.onCompare(i),
+      onMore: (i, x, y) => this.cb.onContext({ kind: 'commit', index: i }, x, y),
+    });
+    this.scroller.append(this.canvas, this.spacer, this.rows.el, this.actions.el);
     host.append(this.scroller);
     this.ctx = this.canvas.getContext('2d')!;
 
@@ -159,6 +256,9 @@ export class ListView {
     mo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
     const onScroll = () => {
       this.scrolledAt = performance.now();
+      this.tip(null);
+      // Another row is under the mouse now.
+      if (this.pointer) this.hoverRow = this.rowAt(this.pointer.y);
       this.dirty = true;
     };
     this.scroller.addEventListener('scroll', onScroll, { passive: true });
@@ -166,6 +266,8 @@ export class ListView {
       () => ro.disconnect(),
       () => mo.disconnect(),
       () => this.scroller.removeEventListener('scroll', onScroll),
+      () => this.tip(null),
+      () => this.actions.dispose(),
       () => this.scroller.remove(),
     );
     this.bindInput();
@@ -191,15 +293,18 @@ export class ListView {
     clearTimeout(this.needTimer);
     clearTimeout(this.settleTimer);
     clearTimeout(this.rowsTimer);
+    clearTimeout(this.tipTimer);
     this.disposers.forEach((d) => d());
   }
 
   set(s: Partial<ListState>): void {
     const relayout = (s.data !== undefined && s.data !== this.state.data) || (s.hidden !== undefined && s.hidden !== this.state.hidden);
     const wipChanged = s.uncommitted !== undefined && (s.uncommitted > 0) !== (this.state.uncommitted > 0);
+    const pulls = this.state.pulls;
     const hash = this.selectedHash;
     this.state = { ...this.state, ...s };
     if (relayout || wipChanged) this.rebuild();
+    else if (this.state.pulls !== pulls) this.measureNames();
     // A screen reader reads the selected row as soon as it changes.
     if (this.selectedHash !== hash) {
       this.writeRows();
@@ -220,6 +325,8 @@ export class ListView {
     this.tagsAt.clear();
     if (!d) {
       this.layout = null;
+      this.cards = [];
+      this.total = 0;
       this.sizeSpacer();
       return;
     }
@@ -254,7 +361,60 @@ export class ListView {
         return head(a) - head(b) || own(a) - own(b) || rank(a) - rank(b);
       });
     }
+    this.dates = groupRows(this.layout.rows.map((i) => d.commits[i].time));
+    this.place();
+    this.measureNames();
     this.sizeSpacer();
+  }
+
+  /** Puts the cards and their rows under each other. */
+  private place(): void {
+    const { groups } = this.dates!;
+    this.tops = new Float64Array(this.rowCount);
+    let y = GAP;
+    if (this.wip) {
+      this.tops[0] = y;
+      y += ROW_H + GAP;
+    }
+    this.cards = groups.map((g) => {
+      const top = y;
+      y += HEAD_H;
+      for (let r = g.first; r <= g.last; r++, y += ROW_H) this.tops[r + this.wip] = y;
+      y += CARD_PAD;
+      const card = { ...g, top, bottom: y };
+      y += GAP;
+      return card;
+    });
+    this.total = y - GAP + FOOT_H;
+  }
+
+  /** The column with branch names is only as wide as the longest one. */
+  private measureNames(): void {
+    const ctx = this.ctx;
+    const d = this.state.data;
+    ctx.font = `600 11px ${this.theme.font}`;
+    let most = 0;
+    for (const [i, tags] of this.tagsAt) if (this.layout!.rowOf[i] >= 0) most = Math.max(most, this.labelWidth(tags[0], tags.length - 1, !!d && this.isHeadTag(tags[0], i)).all);
+    this.names = Math.ceil(most) + 22;
+    this.columns = columnsFor(this.W, this.names);
+    this.graph = null;
+  }
+
+  private isHeadTag(tag: Tag, commit: number): boolean {
+    const d = this.state.data!;
+    return tag.text === d.headBranch && commit === d.head;
+  }
+
+  /** The label itself, and with what stands in front of it. The font must be set. */
+  private labelWidth(tag: Tag, more: number, head: boolean): { label: number; pull: number; all: number } {
+    const pr = this.pullOf(tag);
+    const pull = pr ? this.ctx.measureText(`#${pr}`).width + 8 : 0;
+    const label = this.ctx.measureText(tag.text).width + 16 + (head ? 38 : 0) + (tag.kind === 'tag' ? 12 : 0);
+    return { label, pull, all: label + pull + (more ? 28 : 0) };
+  }
+
+  private pullOf(tag: Tag): number | undefined {
+    return tag.kind === 'branch' || tag.kind === 'remote' ? this.state.pulls.get(tag.chain) : undefined;
   }
 
   private get rowCount(): number {
@@ -262,14 +422,13 @@ export class ListView {
   }
 
   private sizeSpacer(): void {
-    const total = HEADER_H + this.rowCount * ROW_H + 56;
-    this.spacer.style.height = `${Math.max(0, total - this.H)}px`;
+    this.spacer.style.height = `${Math.max(0, this.total - this.H)}px`;
   }
 
   private resize(): void {
     // The scrollbar takes room on the right, so measure inside it.
     this.W = this.scroller.clientWidth || this.host.clientWidth;
-    this.columns = columnsFor(this.W);
+    this.columns = columnsFor(this.W, this.names);
     this.graph = null;
     const before = this.H;
     this.H = this.host.clientHeight;
@@ -279,20 +438,41 @@ export class ListView {
     this.canvas.style.height = `${this.H}px`;
     this.sizeSpacer();
     const row = this.state.selected >= 0 && this.layout ? this.layout.rowOf[this.state.selected] : -1;
-    if (row >= 0 && this.rowY(row) < before && this.rowY(row) > HEADER_H) this.scrollToCommit(this.state.selected, false);
+    if (row >= 0 && this.rowY(row) < before && this.rowY(row) > HEAD_H) this.scrollToCommit(this.state.selected, false);
     this.dirty = true;
   }
 
   /** Screen y of a row's centre. Row -1 is the "uncommitted changes" row when there is one. */
   private rowY(row: number): number {
-    return HEADER_H + (row + this.wip) * ROW_H + ROW_H / 2 - this.scroller.scrollTop;
+    return this.tops[row + this.wip] + ROW_H / 2 - this.scroller.scrollTop;
   }
 
+  /** The first row that ends below `y`, from the top of the list. One past the last when there is none. */
+  private rowBelow(y: number): number {
+    let lo = 0;
+    let hi = this.tops.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.tops[mid] + ROW_H > y) hi = mid;
+      else lo = mid + 1;
+    }
+    return lo - this.wip;
+  }
+
+  /** The row under a point on screen, or -3 between cards and on headings. */
   private rowAt(y: number): number {
-    if (y < HEADER_H) return -3;
-    const r = Math.floor((y - HEADER_H + this.scroller.scrollTop) / ROW_H) - this.wip;
-    if (r >= (this.layout?.rows.length ?? 0)) return -3;
-    return r;
+    const at = y + this.scroller.scrollTop;
+    const r = this.rowBelow(at);
+    if (r >= (this.layout?.rows.length ?? 0) || this.tops[r + this.wip] > at) return -3;
+    const stuck = this.stuckHead();
+    return y < stuck ? -3 : r;
+  }
+
+  /** The bottom of the heading that stays on top, or 0 when none covers rows. */
+  private stuckHead(): number {
+    const scroll = this.scroller.scrollTop;
+    const card = this.cards.find((c) => c.bottom > scroll);
+    return card && card.top < scroll ? Math.min(0, card.bottom - scroll - HEAD_H) + HEAD_H : 0;
   }
 
   private get LW(): number {
@@ -334,9 +514,9 @@ export class ListView {
     const { data: d, selected, stats, pulls, uncommitted, fresh } = this.state;
     const l = this.layout;
     if (!d || !l) return;
-    const top = Math.floor(this.scroller.scrollTop / ROW_H) - this.wip;
-    const first = Math.max(-this.wip, top - MORE_ROWS);
-    const last = Math.min(l.rows.length - 1, top + Math.ceil(this.H / ROW_H) + MORE_ROWS);
+    const top = this.scroller.scrollTop;
+    const first = Math.max(-this.wip, this.rowBelow(top) - MORE_ROWS);
+    const last = Math.min(l.rows.length - 1, this.rowBelow(top + this.H) + MORE_ROWS);
     const at = selected >= 0 ? l.rowOf[selected] : -1;
     const list: TextRow[] = [];
     const add = (r: number) => {
@@ -350,7 +530,7 @@ export class ListView {
     if (at >= 0 && at < first) add(at);
     for (let r = first; r <= last; r++) add(r);
     if (at > last) add(at);
-    this.rows.show(list, this.rowCount);
+    this.rows.show(list, this.rowCount, this.total);
   }
 
   // --- Scrolling ------------------------------------------------------------------------
@@ -358,9 +538,9 @@ export class ListView {
   scrollToCommit(i: number, smooth = true): void {
     const l = this.layout;
     if (!l || i < 0 || l.rowOf[i] < 0) return;
-    const y = HEADER_H + (l.rowOf[i] + this.wip) * ROW_H;
+    const y = this.tops[l.rowOf[i] + this.wip];
     const top = this.scroller.scrollTop;
-    if (y >= top + HEADER_H && y + ROW_H <= top + this.H) return;
+    if (y >= top + HEAD_H && y + ROW_H <= top + this.H) return;
     const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     this.scroller.scrollTo({ top: Math.max(0, y - this.H / 3), behavior: smooth && !reduce ? 'smooth' : 'auto' });
   }
@@ -379,7 +559,7 @@ export class ListView {
 
   /** Rows that fit on screen, for Page Up and Page Down. */
   get page(): number {
-    return Math.max(1, Math.floor((this.H - HEADER_H) / ROW_H) - 1);
+    return Math.max(1, Math.floor((this.H - HEAD_H) / ROW_H) - 1);
   }
 
   // --- Input ---------------------------------------------------------------------------------
@@ -390,8 +570,29 @@ export class ListView {
   }
 
   private labelAt(x: number, y: number): number {
-    const hit = this.labelHits.find((b) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h);
-    return hit ? hit.chain : -1;
+    return this.labelHits.find((b) => inside(b, x, y))?.chain ?? -1;
+  }
+
+  /** Shows the text for what is under the mouse, or takes it away. */
+  private tip(at: { x: number; y: number } | null): void {
+    const hit = at ? this.tipHits.find((b) => inside(b, at.x, at.y)) : undefined;
+    const key = hit ? JSON.stringify(hit.tip) : '';
+    if (key === this.tipKey) return;
+    clearTimeout(this.tipTimer);
+    if (this.tipKey) this.cb.onHover(null);
+    this.tipKey = key;
+    if (!hit) return;
+    const show = () => this.pointer && this.cb.onHover({ ...hit.tip, ...this.pointer });
+    // The card of a branch waits by itself.
+    this.tipTimer = window.setTimeout(show, hit.tip.kind === 'branch' ? 0 : TIP_MS);
+  }
+
+  private leave(): void {
+    this.pointer = null;
+    this.hoverRow = -2;
+    this.hoverChain = -1;
+    this.tip(null);
+    this.dirty = true;
   }
 
   private bindInput(): void {
@@ -402,6 +603,8 @@ export class ListView {
     };
     on('pointermove', (e) => {
       const p = this.local(e);
+      this.pointer = p;
+      this.tip(p);
       const row = this.rowAt(p.y);
       const chain = this.labelAt(p.x, p.y);
       if (row !== this.hoverRow || chain !== this.hoverChain) this.dirty = true;
@@ -409,11 +612,12 @@ export class ListView {
       this.hoverChain = chain;
       c.style.cursor = row >= -1 ? 'pointer' : '';
     });
-    on('pointerleave', () => {
-      this.hoverRow = -2;
-      this.hoverChain = -1;
-      this.dirty = true;
+    on('pointerleave', (e) => {
+      // The buttons on a row belong to it.
+      if (this.actions.el.contains(e.relatedTarget as Node | null)) this.tip(null);
+      else this.leave();
     });
+    this.actions.el.addEventListener('pointerleave', (e) => e.relatedTarget !== c && this.leave());
     on('click', (e) => {
       const p = this.local(e);
       const row = this.rowAt(p.y);
@@ -433,6 +637,7 @@ export class ListView {
     });
     on('contextmenu', (e) => {
       e.preventDefault();
+      this.tip(null);
       const p = this.local(e);
       const chain = this.labelAt(p.x, p.y);
       if (chain >= 0) {
@@ -446,7 +651,7 @@ export class ListView {
 
   // --- Drawing -------------------------------------------------------------------------------
 
-  /** Merged branches step back: faded lines and dots, and quieter text that is still easy to read. */
+  /** Merged branches step back: greyer, fainter lines and dots, and quieter text that is still easy to read. */
   private isQuiet(i: number): boolean {
     const ch = this.state.data!.chains[i];
     return this.state.dimMerged && ch.merged && !ch.isMain;
@@ -457,9 +662,15 @@ export class ListView {
     let a = 1;
     if (s.focus >= 0) a = i === s.focus ? 1 : 0.18;
     else if (this.hoverChain >= 0) a = i === this.hoverChain ? 1 : 0.4;
-    else if (this.isQuiet(i)) a = 0.5;
+    else if (this.isQuiet(i)) a = 0.6;
     if (s.chainMask && !s.chainMask[i]) a *= 0.35;
     return a;
+  }
+
+  /** The colour of a branch. A quiet one is halfway to grey, or yellow would turn into mud. */
+  private chainColor(i: number): string {
+    const col = this.state.colors[i];
+    return this.isQuiet(i) && this.state.focus !== i && this.hoverChain !== i ? blend(col, this.theme.muted, 0.5) : col;
   }
 
   private commitAlpha(i: number): number {
@@ -490,76 +701,183 @@ export class ListView {
     return img.complete && img.naturalWidth > 0 ? img : null;
   }
 
+  /** The photo of a person, when it's here. Asks for it the first time. */
+  private photo(p: { key: string; email: string; hash: string }, want: Map<string, AvatarRequest>): HTMLImageElement | null {
+    const url = this.state.avatars.get(p.key);
+    if (url === undefined && !this.askedPeople.has(p.key)) want.set(p.key, { key: p.key, email: p.email, hash: p.hash });
+    return url ? this.image(url) : null;
+  }
+
   private draw(now: number): void {
     this.stale = false;
     const ctx = this.ctx;
     const t = this.theme;
-    const s = this.state;
-    const d = s.data;
+    const d = this.state.data;
     const l = this.layout;
+    const { W, H } = this;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    ctx.clearRect(0, 0, this.W, this.H);
+    ctx.clearRect(0, 0, W, H);
     this.labelHits = [];
+    this.tipHits = [];
     if (!d || !l) return;
 
-    const W = this.W;
-    const { changes: chgW, date: dateW, count, shortDate } = this.columns;
     const scroll = this.scroller.scrollTop;
-    const r0 = Math.max(-this.wip, Math.floor((scroll - ROW_H) / ROW_H) - this.wip);
-    const r1 = Math.min(l.rows.length - 1, Math.ceil((scroll + this.H) / ROW_H) - this.wip);
+    const r0 = this.rowBelow(scroll);
+    const r1 = Math.min(l.rows.length - 1, this.rowBelow(scroll + H));
     // Only the rows that really show decide how wide the graph is.
-    const top = Math.floor(scroll / ROW_H) - this.wip;
-    this.fitGraph(Math.max(0, top), Math.min(r1, top + Math.ceil((this.H - HEADER_H) / ROW_H)), now);
+    this.fitGraph(Math.max(0, this.rowBelow(scroll + HEAD_H)), Math.max(0, r1), now);
     const graphW = this.graph!.width;
-    const msgX = this.LW + graphW + 6;
-    const dateX = W - 12;
-    const chgX = W - dateW - chgW;
-    const msgEnd = chgW ? chgX - 12 : chgX;
-    const font = t.font;
+    const cardX = this.LW + graphW + CARD_LEFT;
+    const cardR = W - CARD_RIGHT;
+    const { author, changes, date } = this.columns;
+    const rows: RowAt[] = [];
+    for (let r = Math.max(0, r0); r <= r1; r++) {
+      const i = l.rows[r];
+      rows.push({ r, i, y: this.rowY(r), x: this.colX(l.colOf[d.commits[i].chain]), tags: this.tagsAt.get(i) ?? [] });
+    }
+    const f: Frame = {
+      d,
+      l,
+      rows,
+      r0,
+      r1,
+      cards: this.cards.filter((c) => c.bottom > scroll && c.top < scroll + H),
+      graphW,
+      cardX,
+      cardR,
+      msgEnd: cardR - date - changes - author - 12,
+      under: this.stuckHead(),
+      ground: t.plain ? t.bg : t.dark ? blend('#07060f', t.bg, 0.4) : blend('#4b3f8f', t.bg, 0.04),
+      want: new Map(),
+      needStats: [],
+    };
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.textBaseline = 'middle';
 
-    // --- Row backgrounds ---
-    for (let r = r0; r <= r1; r++) {
-      const y = this.rowY(r) - ROW_H / 2;
-      const i = r >= 0 ? l.rows[r] : -1;
-      let fill = '';
-      if (i >= 0 && i === s.selected) fill = withAlphaAny(t.accent, t.dark ? 0.28 : 0.16);
-      else if (i >= 0 && i === s.compare) fill = withAlphaAny(t.accent, 0.12);
-      else if (r === this.hoverRow) fill = t.dark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.04)';
-      else if (i >= 0 && i === d.head) fill = t.dark ? 'rgba(255,255,255,0.035)' : 'rgba(0,0,0,0.03)';
-      if (fill) {
-        ctx.fillStyle = fill;
-        ctx.fillRect(0, y, W, ROW_H);
-      }
-      if (i >= 0 && s.fresh?.[i]) {
-        ctx.fillStyle = withAlphaAny(t.accent, t.dark ? 0.08 : 0.05);
-        ctx.fillRect(0, y, W, ROW_H);
-        ctx.fillStyle = t.accent;
-        ctx.fillRect(0, y, 3, ROW_H);
-      }
-    }
-
-    // --- Graph lines (clipped to the graph column) ---
+    this.drawCards(f);
+    // Rows slide under the heading on top. The graph runs on beside it.
     ctx.save();
     ctx.beginPath();
-    ctx.rect(this.LW, HEADER_H, graphW, this.H - HEADER_H);
+    ctx.rect(0, 0, cardX, H);
+    ctx.rect(cardX, f.under, W - cardX, H);
     ctx.clip();
-    const yOf = (commit: number) => this.rowY(l.rowOf[commit]);
-    const inView = (ra: number, rb: number) => Math.max(ra, rb) >= r0 - 1 && Math.min(ra, rb) <= r1 + 1;
+    this.drawRowFills(f);
+    ctx.restore();
+    this.drawGraph(f);
+    this.drawLabels(f);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(cardX, f.under, W - cardX, H);
+    ctx.clip();
+    this.drawMessages(f);
+    ctx.restore();
+    this.drawHeadings(f);
+    this.drawEnd(f);
+    this.drawBehind(f);
+    this.placeActions(f);
+
+    // The text for screen readers follows, a moment after scrolling stops.
+    clearTimeout(this.rowsTimer);
+    this.rowsTimer = window.setTimeout(() => this.writeRows(), 120);
+
+    // Ask for what's missing, a moment after scrolling stops.
+    const { needStats, want } = f;
+    if (needStats.length || want.size) {
+      clearTimeout(this.needTimer);
+      this.needTimer = window.setTimeout(() => {
+        needStats.forEach((h) => this.askedStats.add(h));
+        for (const key of want.keys()) this.askedPeople.add(key);
+        this.cb.onNeed(needStats, [...want.values()]);
+      }, 140);
+    }
+  }
+
+  private drawCards(f: Frame): void {
+    const ctx = this.ctx;
+    const t = this.theme;
+    const scroll = this.scroller.scrollTop;
+    const card = (top: number, bottom: number) => {
+      roundRect(ctx, f.cardX + 0.5, top + 0.5, f.cardR - f.cardX - 1, bottom - top - 1, 8);
+      if (!t.plain) {
+        ctx.fillStyle = t.dark ? withAlphaAny(t.fg, 0.045) : withAlphaAny(t.bg, 0.82);
+        ctx.fill();
+      }
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = t.plain ? t.border : withAlphaAny(t.fg, t.dark ? 0.08 : 0.12);
+      ctx.stroke();
+    };
+    if (f.r0 < 0) card(this.tops[0] - scroll, this.tops[0] + ROW_H - scroll);
+    // A card that started above the screen has no top edge.
+    for (const c of f.cards) card(Math.max(-20, c.top - scroll), Math.min(this.H + 20, c.bottom - scroll));
+  }
+
+  private drawRowFills(f: Frame): void {
+    const ctx = this.ctx;
+    const s = this.state;
+    const t = this.theme;
+    const left = 6;
+    const right = f.cardR - 4;
+    for (let r = f.r0; r <= f.r1; r++) {
+      const y = this.rowY(r) - ROW_H / 2 + 1;
+      const i = r >= 0 ? f.l.rows[r] : -1;
+      const col = this.chainColor(f.d.commits[i >= 0 ? i : f.d.head].chain);
+      if (i >= 0 && i === f.d.head) {
+        // Where you are: light that falls from its dot onto the message.
+        const light = ctx.createLinearGradient(f.cardX, 0, f.cardX + (right - f.cardX) * 0.7, 0);
+        light.addColorStop(0, withAlpha(col, t.dark ? 0.24 : 0.16));
+        light.addColorStop(1, withAlpha(col, 0));
+        ctx.globalAlpha = this.textAlpha(i);
+        ctx.fillStyle = light;
+        roundRect(ctx, f.cardX + 4, y, right - f.cardX - 4, ROW_H - 2, 6);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+      if (i >= 0 && s.fresh?.[i]) {
+        // New since your last visit: a tint, and a mark on the edge of the card.
+        ctx.fillStyle = withAlphaAny(t.accent, t.dark ? 0.12 : 0.08);
+        roundRect(ctx, f.cardX + 4, y, right - f.cardX - 4, ROW_H - 2, 6);
+        ctx.fill();
+        ctx.fillStyle = t.accent;
+        ctx.fillRect(f.cardX, y - 1, 3, ROW_H);
+      }
+      const strength = i >= 0 && i === s.selected ? (t.dark ? 0.3 : 0.2) : i >= 0 && i === s.compare ? 0.15 : r === this.hoverRow ? (t.dark ? 0.13 : 0.09) : 0;
+      if (!strength) continue;
+      ctx.fillStyle = withAlpha(col, strength);
+      roundRect(ctx, left, y, right - left, ROW_H - 2, 6);
+      ctx.fill();
+      if (i === s.selected || i === s.compare || t.plain) {
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = withAlpha(col, 0.7);
+        if (i === s.compare) ctx.setLineDash([4, 3]);
+        roundRect(ctx, left + 0.5, y + 0.5, right - left - 1, ROW_H - 3, 6);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+  }
+
+  /** The branches as lines, or only the open ones for the `light` they give. `width` is that of an ordinary one. */
+  private drawLines(ctx: CanvasRenderingContext2D, f: Frame, width: number, light = false): void {
+    const { d, l } = f;
+    const s = this.state;
+    const inView = (ra: number, rb: number) => Math.max(ra, rb) >= f.r0 - 3 && Math.min(ra, rb) <= f.r1 + 3;
+    const dark = (chain: number) => light && this.isQuiet(chain) && s.focus !== chain;
+    const style = (chain: number) => {
+      ctx.globalAlpha = this.chainAlpha(chain);
+      ctx.strokeStyle = this.chainColor(chain);
+      ctx.lineWidth = d.chains[chain].isMain ? width * 1.2 : width;
+    };
     d.chains.forEach((ch, i) => {
       const col = l.colOf[i];
-      if (col < 0 || ch.size < 2) return;
+      if (col < 0 || ch.size < 2 || dark(i)) return;
       const ra = l.rowOf[ch.tip];
       const rb = l.rowOf[ch.first];
       if (!inView(ra, rb)) return;
-      ctx.globalAlpha = this.chainAlpha(i);
-      ctx.strokeStyle = s.colors[i];
-      ctx.lineWidth = ch.isMain ? 2.6 : 2.2;
+      style(i);
       ctx.beginPath();
-      ctx.moveTo(this.colX(col), Math.max(HEADER_H - 4, this.rowY(ra)));
-      ctx.lineTo(this.colX(col), Math.min(this.H + 4, this.rowY(rb)));
+      ctx.moveTo(this.colX(col), Math.max(-60, this.rowY(ra)));
+      ctx.lineTo(this.colX(col), Math.min(this.H + 60, this.rowY(rb)));
       ctx.stroke();
     });
     const turn = ROW_H * 0.7;
@@ -568,270 +886,267 @@ export class ListView {
       const rc = l.rowOf[e.c];
       if (rp < 0 || rc < 0 || !inView(rp, rc)) continue;
       const owner = e.merge ? d.commits[e.p].chain : d.commits[e.c].chain;
+      if (dark(owner)) continue;
       const xo = this.colX(l.colOf[owner]);
-      ctx.globalAlpha = this.chainAlpha(owner);
-      ctx.strokeStyle = s.colors[owner];
-      ctx.lineWidth = 2.2;
+      style(owner);
       ctx.beginPath();
       if (e.merge) {
         // Up the merged branch's column, then across into the merge commit.
         const xc = this.colX(l.colOf[d.commits[e.c].chain]);
-        const yc = yOf(e.c);
+        const yc = this.rowY(rc);
         const dir = Math.sign(xc - xo) || 1;
-        ctx.moveTo(xo, yOf(e.p));
+        ctx.moveTo(xo, this.rowY(rp));
         ctx.lineTo(xo, yc + turn);
         ctx.quadraticCurveTo(xo, yc, xo + dir * Math.min(turn, Math.abs(xc - xo)), yc);
         ctx.lineTo(xc, yc);
       } else {
         // Down the new branch's column, then across into the commit it came from.
         const xp = this.colX(l.colOf[d.commits[e.p].chain]);
-        const yp = yOf(e.p);
+        const yp = this.rowY(rp);
         const dir = Math.sign(xp - xo) || 1;
-        ctx.moveTo(xo, yOf(e.c));
+        ctx.moveTo(xo, this.rowY(rc));
         ctx.lineTo(xo, yp - turn);
         ctx.quadraticCurveTo(xo, yp, xo + dir * Math.min(turn, Math.abs(xp - xo)), yp);
         ctx.lineTo(xp, yp);
       }
       ctx.stroke();
     }
+  }
 
-    // Uncommitted changes: a dashed ring above HEAD.
-    if (this.wip && d.head >= 0) {
-      const col = l.colOf[d.commits[d.head].chain];
-      const x = this.colX(col);
+  private drawGraph(f: Frame): void {
+    const ctx = this.ctx;
+    const { d, l } = f;
+    const s = this.state;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(this.LW, 0, f.graphW, this.H);
+    ctx.clip();
+    this.drawLines(ctx, f, 2.2);
+
+    // Uncommitted changes: a dashed ring, with a line to HEAD when nothing is in between.
+    if (this.wip) {
+      const chain = d.commits[d.head].chain;
+      const x = this.colX(l.colOf[chain]);
       const y = this.rowY(-1);
-      const col0 = s.colors[d.commits[d.head].chain];
+      const head = l.rowOf[d.head];
+      const free = l.top[chain] === head && !l.colOf.some((c, i) => c === l.colOf[chain] && i !== chain && l.top[i] < head);
       ctx.globalAlpha = 1;
-      ctx.setLineDash([3, 3]);
-      ctx.strokeStyle = col0;
+      ctx.setLineDash([3, 4]);
+      ctx.strokeStyle = s.colors[chain];
       ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(x, y + R);
-      ctx.lineTo(x, this.rowY(0) - R);
-      ctx.stroke();
+      if (free) {
+        ctx.beginPath();
+        ctx.moveTo(x, y + R);
+        ctx.lineTo(x, this.rowY(head) - R);
+        ctx.stroke();
+      }
       ctx.beginPath();
       ctx.arc(x, y, R - 1, 0, Math.PI * 2);
-      ctx.fillStyle = t.bg;
-      ctx.fill();
       ctx.stroke();
       ctx.setLineDash([]);
     }
     ctx.restore();
 
-    // --- Label connectors, then nodes, then labels ---
-    type Row = { r: number; i: number; y: number; x: number; tags: Tag[] };
-    const rows: Row[] = [];
-    for (let r = Math.max(0, r0); r <= r1; r++) {
-      const i = l.rows[r];
-      const col = l.colOf[d.commits[i].chain];
-      rows.push({ r, i, y: this.rowY(r), x: this.colX(col), tags: this.tagsAt.get(i) ?? [] });
-    }
-    const graphRight = this.LW + graphW;
-
-    // Labels first measure, so connectors can run from their right edge.
-    ctx.font = `600 11px ${font}`;
-    const placed: { row: Row; tag: Tag; x: number; w: number; more: number }[] = [];
-    for (const row of rows) {
+    // From each label to its commit.
+    for (const row of f.rows) {
       if (!row.tags.length) continue;
-      const tag = row.tags[0];
-      const head = tag.text === d.headBranch && row.i === d.head;
-      const pr = tag.kind === 'branch' || tag.kind === 'remote' ? s.pulls.get(tag.chain) : undefined;
-      const extra = (head ? 38 : 0) + (tag.kind === 'tag' ? 12 : 0);
-      const prW = pr ? ctx.measureText(`#${pr}`).width + 8 : 0;
-      const more = row.tags.length - 1;
-      const moreW = more ? 26 : 0;
-      const maxW = this.LW - 14 - prW - moreW;
-      const w = Math.min(maxW, ctx.measureText(tag.text).width + 14 + extra);
-      placed.push({ row, tag, x: this.LW - 8 - w, w, more });
-      // Connector from the label to its commit.
-      const chainCol = s.colors[tag.chain];
-      const isMainLine = d.chains[tag.chain]?.isMain;
-      ctx.globalAlpha = this.commitAlpha(row.i) * (isMainLine || head ? 1 : tag.kind === 'merged' ? 0.3 : 0.5);
-      ctx.strokeStyle = chainCol;
+      const { chain } = row.tags[0];
+      ctx.globalAlpha = this.commitAlpha(row.i) * (this.isHeadTag(row.tags[0], row.i) ? 0.9 : 0.35);
+      ctx.strokeStyle = this.chainColor(chain);
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.moveTo(this.LW - 8, row.y);
-      ctx.lineTo(Math.min(graphRight, row.x - R - 2), row.y);
+      ctx.lineTo(Math.min(this.LW + f.graphW, row.x - (d.commits[row.i].parents.length > 1 ? 5 : R) - 2), row.y);
       ctx.stroke();
     }
 
-    // Nodes (clipped to the graph column).
     ctx.save();
     ctx.beginPath();
-    ctx.rect(this.LW, HEADER_H, graphW, this.H - HEADER_H);
+    ctx.rect(this.LW, 0, f.graphW, this.H);
     ctx.clip();
-    const want: AvatarRequest[] = [];
-    const seenPeople = new Set<string>();
-    for (const row of rows) {
-      const c = d.commits[row.i];
-      const a = this.commitAlpha(row.i);
-      // Solid, so the lines behind don't show through and the initials know what they are on.
-      const col = blend(s.colors[c.chain], t.bg, a);
-      ctx.globalAlpha = 1;
-      if (c.parents.length > 1) {
-        ctx.beginPath();
-        ctx.arc(row.x, row.y, 5, 0, Math.PI * 2);
-        ctx.fillStyle = col;
+    for (const row of f.rows) this.drawDot(f, row);
+    ctx.restore();
+  }
+
+  private drawDot(f: Frame, row: RowAt): void {
+    const ctx = this.ctx;
+    const s = this.state;
+    const c = f.d.commits[row.i];
+    const a = this.commitAlpha(row.i);
+    const merge = c.parents.length > 1;
+    const circle = (r: number) => {
+      ctx.beginPath();
+      ctx.arc(row.x, row.y, r, 0, Math.PI * 2);
+    };
+    // Solid, so the lines behind don't show through and the initials know what they are on.
+    const col = blend(this.chainColor(c.chain), f.ground, a);
+    ctx.globalAlpha = 1;
+    if (merge) {
+      circle(5);
+      ctx.fillStyle = col;
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = f.ground;
+      ctx.stroke();
+    } else {
+      if (row.i === f.d.head) {
+        circle(R + 4);
+        ctx.fillStyle = withAlpha(col, 0.35);
         ctx.fill();
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = t.bg;
+      }
+      const img = this.photo({ key: s.personKey(c.author, c.email), email: c.email, hash: c.hash }, f.want);
+      if (img) {
+        ctx.save();
+        circle(R);
+        ctx.fillStyle = f.ground;
+        ctx.fill();
+        ctx.clip();
+        ctx.globalAlpha = a;
+        ctx.drawImage(img, row.x - R, row.y - R, R * 2, R * 2);
+        ctx.restore();
+        circle(R);
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = col;
         ctx.stroke();
       } else {
-        if (row.i === d.head) {
-          ctx.beginPath();
-          ctx.arc(row.x, row.y, R + 4.5, 0, Math.PI * 2);
-          ctx.fillStyle = withAlpha(col, 0.35);
-          ctx.fill();
-        }
-        const key = s.personKey(c.author, c.email);
-        const url = s.avatars.get(key);
-        if (url === undefined && !seenPeople.has(key) && !this.askedPeople.has(key)) {
-          seenPeople.add(key);
-          want.push({ key, email: c.email, hash: c.hash });
-        }
-        const img = url ? this.image(url) : null;
-        if (img) {
-          ctx.save();
-          ctx.beginPath();
-          ctx.arc(row.x, row.y, R, 0, Math.PI * 2);
-          ctx.fillStyle = t.bg;
-          ctx.fill();
-          ctx.clip();
-          ctx.globalAlpha = a;
-          ctx.drawImage(img, row.x - R, row.y - R, R * 2, R * 2);
-          ctx.restore();
-          ctx.beginPath();
-          ctx.arc(row.x, row.y, R, 0, Math.PI * 2);
-          ctx.lineWidth = 2.2;
-          ctx.strokeStyle = col;
-          ctx.stroke();
-        } else {
-          ctx.beginPath();
-          ctx.arc(row.x, row.y, R, 0, Math.PI * 2);
-          ctx.fillStyle = col;
-          ctx.fill();
-          ctx.font = `700 8.5px ${font}`;
-          ctx.fillStyle = inkOn(col);
-          ctx.globalAlpha = 0.4 + 0.6 * a;
-          ctx.textAlign = 'center';
-          ctx.fillText(initials(c.author), row.x, row.y + 0.5);
-          ctx.textAlign = 'left';
-        }
-      }
-      if (row.i === s.selected || row.i === s.compare) {
-        ctx.globalAlpha = 1;
-        ctx.beginPath();
-        ctx.arc(row.x, row.y, (c.parents.length > 1 ? 5 : R) + 3.5, 0, Math.PI * 2);
-        ctx.lineWidth = 1.6;
-        ctx.strokeStyle = row.i === s.selected ? t.fg : t.accent;
-        if (row.i === s.compare) ctx.setLineDash([3, 2.5]);
-        ctx.stroke();
-        ctx.setLineDash([]);
+        circle(R);
+        ctx.fillStyle = col;
+        ctx.fill();
+        ctx.font = `700 8.5px ${this.theme.font}`;
+        ctx.fillStyle = inkOn(col);
+        ctx.globalAlpha = 0.4 + 0.6 * a;
+        ctx.textAlign = 'center';
+        ctx.fillText(initials(c.author), row.x, row.y + 0.5);
+        ctx.textAlign = 'left';
       }
     }
-    ctx.restore();
+    if (row.i === s.selected || row.i === s.compare) {
+      ctx.globalAlpha = 1;
+      circle((merge ? 5 : R) + 2.5);
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = this.theme.fg;
+      if (row.i === s.compare) ctx.setLineDash([3, 2.5]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    this.tipHits.push({ x: row.x - R, y: row.y - R, w: R * 2, h: R * 2, tip: { kind: 'commit', index: row.i } });
+  }
 
-    // Labels on top.
-    for (const p of placed) {
-      const { row, tag, x, w, more } = p;
-      const col = s.colors[tag.chain];
-      const head = tag.text === d.headBranch && row.i === d.head;
+  private drawLabels(f: Frame): void {
+    const ctx = this.ctx;
+    const t = this.theme;
+    const s = this.state;
+    const on = { bg: f.ground, dark: t.dark };
+    for (const row of f.rows) {
+      if (!row.tags.length) continue;
+      const tag = row.tags[0];
+      const more = row.tags.length - 1;
+      const head = this.isHeadTag(tag, row.i);
+      ctx.font = `600 11px ${t.font}`;
+      const size = this.labelWidth(tag, more, head);
+      const w = Math.min(this.LW - 14 - (size.all - size.label), size.label);
+      const x = this.LW - 8 - w;
       const y = row.y - TAG_H / 2;
+      const col = s.colors[tag.chain];
       const quiet = this.isQuiet(tag.chain) && !head;
-      // An outline: tags, and branches that are done or no longer exist.
-      const outlined = quiet || tag.kind === 'tag' || tag.kind === 'merged';
+      const plate = head ? col : tag.kind === 'tag' ? f.ground : quiet ? quietPlate(col, on) : openPlate(col, on);
       ctx.globalAlpha = this.textAlpha(row.i);
-      roundRect(ctx, x, y, w, TAG_H, 3);
-      if (outlined) {
-        ctx.fillStyle = tag.kind === 'tag' ? t.bg : quietPlate(col, t);
-        ctx.fill();
-        ctx.lineWidth = 1.2;
-        ctx.strokeStyle = quiet ? withAlpha(col, 0.55) : col;
-        ctx.stroke();
-      } else {
-        ctx.fillStyle = col;
-        ctx.fill();
-      }
-      if (tag.chain === s.focus || tag.chain === this.hoverChain) {
-        ctx.lineWidth = 1.5;
-        ctx.strokeStyle = t.fg;
-        ctx.stroke();
-      }
-      const ink = quiet ? quietInk(t) : outlined ? t.fg : inkOn(col);
-      ctx.font = `600 11px ${font}`;
-      ctx.fillStyle = ink;
-      let tx = x + 7;
+      roundRect(ctx, x + 0.5, y + 0.5, w - 1, TAG_H - 1, 6);
+      ctx.fillStyle = plate;
+      ctx.fill();
+      ctx.lineWidth = 1;
+      const lit = tag.chain === s.focus || tag.chain === this.hoverChain;
+      ctx.strokeStyle = lit ? t.fg : head ? col : withAlpha(col, quiet ? 0.28 : 0.65);
+      ctx.stroke();
+      const ink = head ? inkOn(col) : quiet ? quietInk(t) : t.fg;
+      let tx = x + 8;
       if (tag.kind === 'tag') {
         ctx.fillStyle = col;
         ctx.fillText('◆', tx, row.y + 0.5);
-        ctx.fillStyle = ink;
         tx += 12;
       }
-      const textMax = w - (tx - x) - 7 - (head ? 38 : 0);
-      ctx.fillText(fit(ctx, tag.text, textMax), tx, row.y + 0.5);
-      if (head) {
-        ctx.font = `700 9px ${font}`;
-        ctx.globalAlpha *= 0.85;
-        ctx.fillText('HEAD', x + w - 36, row.y + 0.5);
+      ctx.fillStyle = ink;
+      // The name matters more than the word HEAD: the solid colour says that too.
+      const word = head && w >= size.label;
+      ctx.fillText(fit(ctx, tag.text, w - (tx - x) - 7 - (word ? 38 : 0)), tx, row.y + 0.5);
+      if (word) {
+        ctx.font = `700 9px ${t.font}`;
+        ctx.fillText('HEAD', x + w - 34, row.y + 0.5);
       }
-      this.labelHits.push({ x, y, w, h: TAG_H, chain: tag.chain });
+      const box = { x, y, w, h: TAG_H };
+      this.labelHits.push({ ...box, chain: tag.chain });
+      this.tipHits.push({ ...box, tip: { kind: 'branch', index: tag.chain } });
 
-      const pr = tag.kind === 'branch' || tag.kind === 'remote' ? s.pulls.get(tag.chain) : undefined;
       let left = x;
       if (more) {
-        ctx.globalAlpha = this.textAlpha(row.i);
-        ctx.font = `600 10px ${font}`;
-        const mw = 22;
-        left = x - mw - 4;
-        roundRect(ctx, left, y + 1, mw, TAG_H - 2, 3);
-        ctx.fillStyle = t.dark ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.07)';
+        left = x - 28;
+        roundRect(ctx, left, y + 1, 24, TAG_H - 2, 6);
+        ctx.fillStyle = withAlphaAny(t.fg, 0.12);
         ctx.fill();
-        ctx.fillStyle = t.muted;
+        ctx.font = `600 10px ${t.font}`;
+        ctx.fillStyle = t.fg;
         ctx.textAlign = 'center';
-        ctx.fillText(`+${more}`, left + mw / 2, row.y + 0.5);
+        ctx.fillText(`+${more}`, left + 12, row.y + 0.5);
         ctx.textAlign = 'left';
+        const others = row.tags.slice(1).map((o) => o.text);
+        this.tipHits.push({ x: left, y, w: 24, h: TAG_H, tip: { kind: 'note', title: others.join(', '), meta: `Also on this commit, with ${tag.text}` } });
       }
+      const pr = this.pullOf(tag);
       if (pr) {
-        ctx.globalAlpha = this.textAlpha(row.i);
-        ctx.font = `600 11px ${font}`;
+        ctx.font = `600 11px ${t.font}`;
         ctx.fillStyle = t.dark ? '#3fd16a' : '#1a7f37';
         ctx.textAlign = 'right';
         ctx.fillText(`#${pr}`, left - 5, row.y + 0.5);
         ctx.textAlign = 'left';
       }
     }
+  }
 
-    // --- Message, changes and date ---
-    const needStats: string[] = [];
-    for (const row of rows) {
-      const c = d.commits[row.i];
-      const col = s.colors[c.chain];
+  private drawMessages(f: Frame): void {
+    const ctx = this.ctx;
+    const t = this.theme;
+    const s = this.state;
+    const textX = f.cardX + TEXT;
+    const right = f.cardR - 12;
+    const { author, changes, count, date, shortDate } = this.columns;
+    const chgX = f.cardR - date - changes;
+    for (const row of f.rows) {
+      const c = f.d.commits[row.i];
       const a = this.commitAlpha(row.i);
+      const words = this.textAlpha(row.i);
+      const mid = row.y + 0.5;
       ctx.globalAlpha = a;
-      ctx.fillStyle = col;
-      roundRect(ctx, msgX, row.y - 9, 3, 18, 1.5);
+      ctx.fillStyle = this.chainColor(c.chain);
+      roundRect(ctx, f.cardX + 11, row.y - 7, 3, 14, 1.5);
       ctx.fill();
-      ctx.font = `${row.i === d.head ? 600 : 400} 12.5px ${font}`;
-      ctx.globalAlpha = this.textAlpha(row.i);
-      ctx.fillStyle = c.parents.length > 1 || (this.isQuiet(c.chain) && s.focus !== c.chain) ? t.muted : t.fg;
-      ctx.fillText(fit(ctx, c.subject || '(no message)', msgEnd - msgX - 12), msgX + 12, row.y + 0.5);
+
+      ctx.globalAlpha = words;
+      const quiet = this.isQuiet(c.chain) && s.focus !== c.chain;
+      const ink = c.parents.length > 1 ? t.muted : quiet ? quietInk(t) : t.fg;
+      const max = f.msgEnd - textX;
+      ctx.font = `${row.i === f.d.head ? 600 : 400} 13px ${t.font}`;
+      if (this.drawSubject(c.subject || '(no message)', textX, mid, max, ink)) {
+        this.addRowTip(f, row, textX, max, { kind: 'commit', index: row.i });
+      }
+
+      ctx.font = `12px ${t.font}`;
+      ctx.fillStyle = t.muted;
+      if (author) ctx.fillText(fit(ctx, c.author, author - 24), f.msgEnd + 12, mid);
 
       const st = s.stats.get(c.hash);
-      if (st && chgW) {
+      if (st && changes) {
         const [add, del] = st;
         const bw = count ? 46 : 44;
         const bx = count ? chgX + 40 : chgX;
         if (count) {
-          ctx.font = `11px ${font}`;
-          ctx.fillStyle = t.muted;
           ctx.textAlign = 'right';
-          ctx.fillText(shortCount(add + del), chgX + 32, row.y + 0.5);
+          ctx.fillText(shortCount(add + del), chgX + 32, mid);
           ctx.textAlign = 'left';
         }
         ctx.globalAlpha = a;
         ctx.save();
         roundRect(ctx, bx, row.y - 3, bw, 6, 3);
-        ctx.fillStyle = t.dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.07)';
+        ctx.fillStyle = withAlphaAny(t.fg, 0.1);
         ctx.fill();
         const [green, red] = changeBar(add, del, bw);
         roundRect(ctx, bx, row.y - 3, green + red, 6, 3);
@@ -841,62 +1156,204 @@ export class ListView {
         ctx.fillStyle = DEL;
         ctx.fillRect(bx + green, row.y - 3, red, 6);
         ctx.restore();
-        ctx.globalAlpha = this.textAlpha(row.i);
-      } else if (!this.askedStats.has(c.hash)) needStats.push(c.hash);
+        ctx.globalAlpha = words;
+        this.addRowTip(f, row, chgX, changes - 14, { kind: 'note', title: `${plural(add, 'line')} added`, meta: `${plural(del, 'line')} deleted` });
+      } else if (!st && !this.askedStats.has(c.hash)) f.needStats.push(c.hash);
 
-      ctx.font = `12px ${font}`;
       ctx.fillStyle = t.muted;
       ctx.textAlign = 'right';
-      ctx.fillText(shortDate ? shortTime(c.time) : listDate(c.time), dateX, row.y + 0.5);
+      ctx.fillText(rowDate(c.time, this.dates!.landed[row.r], this.dates!.unit, shortDate), right, mid);
       ctx.textAlign = 'left';
+      this.addRowTip(f, row, right - 60, 60, { kind: 'note', title: relTime(c.time), meta: fullDate(c.time) });
     }
 
-    if (this.wip) {
-      const y = this.rowY(-1);
-      if (y > HEADER_H - ROW_H) {
-        ctx.globalAlpha = 1;
-        ctx.font = `italic 12.5px ${font}`;
-        ctx.fillStyle = t.muted;
-        const n = s.uncommitted;
-        ctx.fillText(`${n} uncommitted ${n === 1 ? 'change' : 'changes'} · click to open Source Control`, msgX + 12, y + 0.5);
+    if (f.r0 < 0) {
+      const n = s.uncommitted;
+      const y = this.rowY(-1) + 0.5;
+      ctx.globalAlpha = 1;
+      ctx.font = `600 13px ${t.font}`;
+      ctx.fillStyle = t.fg;
+      const text = fit(ctx, plural(n, 'uncommitted change'), f.cardR - 12 - textX);
+      ctx.fillText(text, textX, y);
+      const x = textX + ctx.measureText(text).width + 10;
+      ctx.font = `12px ${t.font}`;
+      ctx.fillStyle = t.muted;
+      ctx.fillText(fit(ctx, 'Open Source Control', f.cardR - 12 - x), x, y);
+    }
+  }
+
+  /** Not where the heading on top covers the row. */
+  private addRowTip(f: Frame, row: RowAt, x: number, w: number, tip: ListHover): void {
+    if (row.y - ROW_H / 2 >= f.under) this.tipHits.push({ x, y: row.y - ROW_H / 2, w, h: ROW_H, tip });
+  }
+
+  /** The subject, with "feat:" and "(#12)" quieter than what it says. True when it had to be cut. */
+  private drawSubject(subject: string, x: number, y: number, max: number, ink: string): boolean {
+    const ctx = this.ctx;
+    const quiet = this.theme.muted;
+    const [, type = '', text = subject, pull = ''] = SUBJECT.exec(subject) ?? [];
+    let at = x;
+    const write = (part: string, color: string) => {
+      const shown = fit(ctx, part, x + max - at);
+      ctx.fillStyle = color;
+      ctx.fillText(shown, at, y);
+      at += ctx.measureText(shown).width;
+      return shown !== part;
+    };
+    return (type !== '' && write(type, quiet)) || write(text, ink) || (pull !== '' && write(pull, quiet));
+  }
+
+  private peopleOf(card: Card): Person[] {
+    if (card.people) return card.people;
+    const { commits } = this.state.data!;
+    const found = new Map<string, Person>();
+    for (let r = card.first; r <= card.last; r++) {
+      const c = commits[this.layout!.rows[r]];
+      const key = this.state.personKey(c.author, c.email);
+      const p = found.get(key);
+      if (p) p.count++;
+      else found.set(key, { key, name: c.author, email: c.email, hash: c.hash, count: 1 });
+    }
+    return (card.people = [...found.values()].sort((a, b) => b.count - a.count));
+  }
+
+  /** The date, how many commits, and whose. */
+  private drawHeadings(f: Frame): void {
+    const ctx = this.ctx;
+    const t = this.theme;
+    const scroll = this.scroller.scrollTop;
+    ctx.globalAlpha = 1;
+    for (const card of f.cards) {
+      const top = Math.max(card.top - scroll, Math.min(0, card.bottom - scroll - HEAD_H));
+      const y = top + HEAD_H / 2 + 1;
+      const x = f.cardX + 12;
+      const right = f.cardR - 12;
+      const people = this.peopleOf(card);
+      const step = 16;
+      const faces = Math.min(f.cardR - f.cardX < 340 ? 3 : FACES, people.length);
+      const facesW = 18 + (faces - 1) * step;
+      ctx.font = `600 13px ${t.font}`;
+      ctx.fillStyle = t.fg;
+      const room = right - facesW - 12 - x;
+      // Without the day of the week when that doesn't fit.
+      const label = fit(ctx, ctx.measureText(card.label).width <= room ? card.label : card.label.replace(/^\w+, /, ''), room);
+      ctx.fillText(label, x, y);
+      const after = x + ctx.measureText(label).width + 10;
+      ctx.font = `12px ${t.font}`;
+      ctx.fillStyle = t.muted;
+      const n = card.last - card.first + 1;
+      const count = plural(n, 'commit');
+      if (after + ctx.measureText(count).width < right - facesW - 12) ctx.fillText(count, after, y);
+
+      // Whoever did most is on the left, on top of the others.
+      for (let k = faces - 1; k >= 0; k--) this.drawFace(f, people[k], right - facesW + 9 + k * step, y);
+      const by = people.slice(0, 8).map((p) => `${p.name} ${p.count}`);
+      if (people.length > 8) by.push(`and ${people.length - 8} more`);
+      this.tipHits.push({ x: right - facesW, y: y - 9, w: facesW, h: 18, tip: { kind: 'note', title: `${count} by ${plural(people.length, 'person', 'people')}`, meta: by.join(' · ') } });
+
+      // Rows are under this one.
+      if (card.top < scroll) {
+        ctx.strokeStyle = withAlphaAny(t.fg, 0.14);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(f.cardX + 1, top + HEAD_H - 0.5);
+        ctx.lineTo(f.cardR - 1, top + HEAD_H - 0.5);
+        ctx.stroke();
       }
     }
+  }
 
-    // --- Header ---
-    ctx.globalAlpha = 1;
-    ctx.fillStyle = t.bg;
-    ctx.fillRect(0, 0, W, HEADER_H);
-    ctx.fillStyle = t.surface;
-    ctx.fillRect(0, 0, W, HEADER_H);
-    ctx.strokeStyle = t.border;
-    ctx.lineWidth = 1;
+  private drawFace(f: Frame, p: Person, x: number, y: number): void {
+    const ctx = this.ctx;
+    const t = this.theme;
+    const img = this.photo(p, f.want);
+    ctx.save();
     ctx.beginPath();
-    ctx.moveTo(0, HEADER_H - 0.5);
-    ctx.lineTo(W, HEADER_H - 0.5);
-    ctx.stroke();
-    ctx.font = `600 11px ${font}`;
-    ctx.fillStyle = t.muted;
-    ctx.textAlign = 'right';
-    ctx.fillText('Branch', this.LW - 10, HEADER_H / 2);
-    ctx.fillText('Date', dateX, HEADER_H / 2);
-    ctx.textAlign = 'left';
-    ctx.fillText('Graph', this.LW + 8, HEADER_H / 2);
-    ctx.fillText('Commit message', msgX + 12, HEADER_H / 2);
-    if (chgW) ctx.fillText('Changes', chgX, HEADER_H / 2);
-
-    // The text for screen readers follows, a moment after scrolling stops.
-    clearTimeout(this.rowsTimer);
-    this.rowsTimer = window.setTimeout(() => this.writeRows(), 120);
-
-    // Ask for what's missing, a moment after scrolling stops.
-    if (needStats.length || want.length) {
-      clearTimeout(this.needTimer);
-      this.needTimer = window.setTimeout(() => {
-        needStats.forEach((h) => this.askedStats.add(h));
-        want.forEach((p) => this.askedPeople.add(p.key));
-        this.cb.onNeed(needStats, want);
-      }, 140);
+    ctx.arc(x, y, 9.5, 0, Math.PI * 2);
+    ctx.fillStyle = blend(t.fg, f.ground, 0.08);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(x, y, 8, 0, Math.PI * 2);
+    if (img) {
+      ctx.clip();
+      ctx.drawImage(img, x - 8, y - 8, 16, 16);
+    } else {
+      const hue = avatarHue(p.email || p.name);
+      ctx.fillStyle = t.dark ? `hsl(${hue}, 32%, 32%)` : `hsl(${hue}, 50%, 86%)`;
+      ctx.fill();
+      ctx.font = `700 7.5px ${t.font}`;
+      ctx.fillStyle = t.dark ? `hsl(${hue}, 60%, 88%)` : `hsl(${hue}, 60%, 24%)`;
+      ctx.textAlign = 'center';
+      ctx.fillText(initials(p.name), x, y + 0.5);
     }
+    ctx.restore();
+  }
+
+  /** Under the last card: this is all, or why there is no more. */
+  private drawEnd(f: Frame): void {
+    const last = this.cards[this.cards.length - 1];
+    if (!last) return;
+    const y = last.bottom - this.scroller.scrollTop + 24;
+    if (y > this.H + 20) return;
+    const ctx = this.ctx;
+    const n = f.l.rows.length;
+    const oldest = f.d.commits[f.l.rows[n - 1]].time;
+    const text = f.d.truncated
+      ? `Only the newest ${plural(f.d.commits.length, 'commit')} are loaded. Raise “maxCommits” in the settings to see more.`
+      : `That’s everything: ${plural(n, 'commit')} since ${new Date(oldest * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })}`;
+    ctx.globalAlpha = 1;
+    ctx.font = `12px ${this.theme.font}`;
+    ctx.fillStyle = this.theme.muted;
+    ctx.fillText(fit(ctx, text, f.cardR - f.cardX - 24), f.cardX + 12, y);
+  }
+
+  /** What is behind everything: the light of the branches. Drawn last, underneath. */
+  private drawBehind(f: Frame): void {
+    const ctx = this.ctx;
+    const { W, H } = this;
+    // The graph fades out at the top, next to the heading that stays there.
+    const gone = Math.min(1, this.scroller.scrollTop / HEAD_H);
+    if (gone > 0) {
+      ctx.save();
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = 'destination-out';
+      const fade = ctx.createLinearGradient(0, 0, 0, HEAD_H);
+      fade.addColorStop(0, `rgba(0,0,0,${gone})`);
+      fade.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = fade;
+      ctx.fillRect(0, 0, f.cardX, HEAD_H);
+      ctx.restore();
+    }
+    let lights = '';
+    const { colors, focus } = this.state;
+    const main = f.d.chains.findIndex((c) => c.isMain);
+    if (!this.theme.plain && colors.length) {
+      const here = f.d.commits[f.d.head]?.chain ?? main;
+      const near = focus >= 0 ? focus : Math.max(0, main);
+      lights = this.backdrop.paint(ctx, W, H, {
+        near: colors[near],
+        // On main itself, a blue that sits next to its violet.
+        across: focus >= 0 ? colors[focus] : here === main || here < 0 ? '#1e90ff' : colors[here],
+        // Not the real middle, which moves while the graph changes width.
+        x: this.LW + 60,
+        dark: this.theme.dark,
+        lines: (c, width) => this.drawLines(c, f, width, true),
+      });
+    }
+    const behind = lights ? `${lights}, ${f.ground}` : f.ground;
+    if (behind !== this.behind) this.host.style.background = this.behind = behind;
+  }
+
+  /** The buttons at the end of the row under the mouse. */
+  private placeActions(f: Frame): void {
+    const r = this.hoverRow;
+    const covered = r >= 0 && this.rowY(r) - ROW_H / 2 < f.under;
+    if (r < 0 || r > f.r1 || covered || !this.pointer || !this.columns.changes) return this.actions.show(null);
+    const commit = f.l.rows[r];
+    const { selected } = this.state;
+    // Over the end of the message, or over the numbers when the message is short of room.
+    const right = this.W - (f.msgEnd - f.cardX > 380 ? f.msgEnd : f.cardR - 4);
+    this.actions.show({ top: this.tops[r + this.wip], right, commit, hash: f.d.commits[commit].hash, canCompare: selected >= 0 && selected !== commit });
   }
 }
 

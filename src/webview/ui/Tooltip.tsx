@@ -1,4 +1,4 @@
-/** What shows next to the mouse on the map and in the galaxy. */
+/** What shows next to the mouse, in every view. */
 import { useLayoutEffect, useMemo, useRef } from 'preact/hooks';
 import type { GraphData, PullRequest } from '../../core/types';
 import type { Hover } from '../map/controller';
@@ -60,6 +60,7 @@ function describe(hover: Exclude<Hover, { kind: 'branch' }>, graph: GraphData, c
     const where = s.kind === 'merge' || s.kind === 'forkEnd' ? 'Continues' : 'Comes from';
     return { title, meta: `${where} ${relTime(graph.commits[s.target].time)} · click to jump there`, color: colors[s.chain] };
   }
+  if (hover.kind === 'note') return { title: hover.title, meta: hover.meta };
   if (hover.kind === 'moon') return { title: hover.commit.subject || '(no message)', meta: `${hover.commit.author} · ${relTime(hover.commit.time)} · click to open on GitHub` };
   return { title: 'Uncommitted changes', meta: 'Click to open Source Control' };
 }

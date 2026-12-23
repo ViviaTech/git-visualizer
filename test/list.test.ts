@@ -3,8 +3,9 @@ import { computeLayout } from '../src/core/layout';
 import { columnsBetween, computeListLayout } from '../src/core/listLayout';
 import type { RepoSnapshot } from '../src/core/types';
 import { changeBar, columnsFor, graphSize, shortCount } from '../src/webview/list/columns';
+import { groupLabel, groupRows, rowDate } from '../src/webview/list/groups';
 import { describeCommit } from '../src/webview/list/rows';
-import { branchColor, contrast, inkOn, quietInk, quietPlate } from '../src/webview/map/theme';
+import { branchColor, contrast, inkOn, openPlate, quietInk, quietPlate } from '../src/webview/map/theme';
 
 /** Three branches side by side long ago, then only main. */
 function history(): RepoSnapshot {
@@ -39,7 +40,7 @@ describe('the list', () => {
     for (const width of [360, 400, 520, 700, 1200]) {
       const c = columnsFor(width);
       const g = graphSize(30, width, c);
-      expect(width - c.label - c.changes - c.date - g.width).toBeGreaterThanOrEqual(150);
+      expect(width - c.label - c.author - c.changes - c.date - g.width).toBeGreaterThanOrEqual(150);
       expect(graphSize(1, width, c).width).toBeLessThan(40);
     }
     expect(graphSize(12, 505, columnsFor(505)).gap).toBeLessThan(graphSize(12, 1400, columnsFor(1400)).gap);
@@ -66,15 +67,63 @@ describe('the list', () => {
   });
 });
 
+describe('the date headings', () => {
+  const at = (y: number, m: number, d: number, h = 12, min = 0) => new Date(y, m - 1, d, h, min).getTime() / 1000;
+  // A Wednesday.
+  const now = at(2026, 12, 23, 18);
+
+  it('puts every row under one heading, in order', () => {
+    const times = [at(2026, 12, 23, 9), at(2026, 12, 23, 8), at(2026, 12, 23, 7), at(2026, 12, 22), at(2026, 12, 22), at(2026, 12, 14), at(2026, 12, 14), at(2026, 12, 14), at(2024, 1, 28)];
+    const { unit, groups } = groupRows(times, now);
+    expect(unit).toBe('week');
+    const busy = groupRows([...times.slice(0, 8), at(2026, 12, 14)], now);
+    expect(busy.unit).toBe('day');
+    expect(busy.groups).toEqual([
+      { first: 0, last: 2, label: 'Today' },
+      { first: 3, last: 4, label: 'Yesterday' },
+      { first: 5, last: 8, label: 'Monday, 14 December' },
+    ]);
+    expect(groups.map((g) => g.last - g.first + 1).reduce((a, b) => a + b)).toBe(times.length);
+    expect(groupRows([], now).groups).toEqual([]);
+  });
+
+  it('takes longer units when commits are far apart', () => {
+    const everyWeek = Array.from({ length: 40 }, (_, i) => now - i * 7 * 86400);
+    expect(groupRows(everyWeek, now).unit).toBe('month');
+    expect(groupRows([now, at(2020, 5, 1)], now).unit).toBe('year');
+  });
+
+  it('keeps a rebased commit and a wrong clock from splitting a day', () => {
+    // Written in 2020 but on top of today's; and one from the year 2090.
+    const times = [at(2026, 12, 23, 9), at(2020, 1, 1), at(2026, 12, 23, 8), at(2026, 12, 23, 7), at(2026, 12, 21), at(2090, 1, 1), at(2026, 12, 21), at(2026, 12, 21)];
+    const { groups, landed, unit } = groupRows(times, now);
+    expect(groups.map((g) => g.label)).toEqual(['Today', 'Monday, 21 December']);
+    expect(rowDate(times[0], landed[0], unit, false)).toBe('09:00');
+    // Its own date still shows.
+    expect(rowDate(times[1], landed[1], unit, false)).toBe('1 Jan 2020');
+  });
+
+  it('names weeks, months and years', () => {
+    expect(groupLabel(at(2026, 12, 21), 'week', now)).toBe('This week');
+    expect(groupLabel(at(2026, 12, 20), 'week', now)).toBe('Last week');
+    expect(groupLabel(at(2026, 11, 11), 'week', now)).toBe('9 – 15 Nov');
+    expect(groupLabel(at(2024, 2, 1), 'week', now)).toBe('29 Jan – 4 Feb 2024');
+    expect(groupLabel(at(2026, 3, 1), 'month', now)).toBe('March');
+    expect(groupLabel(at(2024, 3, 1), 'month', now)).toBe('March 2024');
+    expect(groupLabel(at(2024, 3, 1), 'year', now)).toBe('2024');
+  });
+});
+
 describe('colours', () => {
   it('writes readable names on every branch colour', () => {
     for (const dark of [true, false]) {
       // VS Code's own dark and light themes.
-      const theme = dark ? { bg: 'rgb(31, 31, 31)', fg: 'rgb(204, 204, 204)', muted: 'rgb(157, 157, 157)' } : { bg: '#ffffff', fg: '#3b3b3b', muted: '#717171' };
+      const theme = dark ? { dark, bg: 'rgb(31, 31, 31)', fg: 'rgb(204, 204, 204)', muted: 'rgb(157, 157, 157)' } : { dark, bg: '#ffffff', fg: '#3b3b3b', muted: '#717171' };
       for (let i = 0; i < 60; i++) {
         const col = branchColor(`branch-${i}`, i === 0, dark);
         expect(contrast(inkOn(col), col)).toBeGreaterThanOrEqual(3);
         expect(contrast(quietInk(theme), quietPlate(col, theme))).toBeGreaterThanOrEqual(4.5);
+        expect(contrast(theme.fg, openPlate(col, theme))).toBeGreaterThanOrEqual(4.5);
       }
     }
   });

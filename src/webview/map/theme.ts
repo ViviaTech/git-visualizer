@@ -6,6 +6,8 @@
 
 export interface Theme {
   dark: boolean;
+  /** A high contrast theme: plain backgrounds and clear borders. */
+  plain: boolean;
   bg: string;
   fg: string;
   muted: string;
@@ -49,6 +51,7 @@ export function readTheme(): Theme {
   body.appendChild(probe);
   const t: Theme = {
     dark,
+    plain: body.classList.contains('vscode-high-contrast') || body.classList.contains('vscode-high-contrast-light'),
     bg: resolve(probe, 'var(--vscode-editor-background)', dark ? '#1e1e1e' : '#ffffff'),
     fg: resolve(probe, 'var(--vscode-foreground)', dark ? '#cccccc' : '#333333'),
     muted: resolve(probe, 'var(--vscode-descriptionForeground)', dark ? '#9d9d9d' : '#717171'),
@@ -110,6 +113,9 @@ export function contrast(a: string, b: string): number {
 /** A branch that is done: its name on a hint of its colour. Quieter than the others, but easy to read. */
 export const quietPlate = (color: string, t: Pick<Theme, 'bg'>): string => blend(color, t.bg, 0.1);
 export const quietInk = (t: Pick<Theme, 'fg' | 'muted'>): string => blend(t.fg, t.muted, 0.35);
+
+/** An open branch: its name on a clear tint of its colour. */
+export const openPlate = (color: string, t: Pick<Theme, 'bg' | 'dark'>): string => blend(color, t.bg, t.dark ? 0.3 : 0.18);
 
 /** Text for a solid background: white on strong colours, or near-black where white would be hard to read. */
 export function inkOn(color: string): string {

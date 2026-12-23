@@ -45,6 +45,8 @@ export class ListRows {
 
   constructor(
     private rowHeight: number,
+    /** Where a row starts, from the top of the list. */
+    private topOf: (row: number) => number,
     onPick: (row: number) => void,
     onMenu: (row: number, x: number, y: number) => void,
   ) {
@@ -68,7 +70,7 @@ export class ListRows {
   }
 
   /** `rows` from top to bottom. Options that stay keep their element, so a screen reader doesn't lose its place. */
-  show(rows: Row[], total: number): void {
+  show(rows: Row[], total: number, height: number): void {
     const keep = new Set(rows.map((r) => r.row));
     for (const [row, el] of this.options) {
       if (keep.has(row)) continue;
@@ -84,18 +86,18 @@ export class ListRows {
         el.id = `list-row-${r.row}`;
         el.setAttribute('role', 'option');
         el.dataset.row = String(r.row);
-        el.style.top = `${r.row * this.rowHeight}px`;
         el.style.height = `${this.rowHeight}px`;
         this.options.set(r.row, el);
         this.el.insertBefore(el, before);
       } else before = el.nextElementSibling;
+      el.style.top = `${this.topOf(r.row)}px`;
       if (el.textContent !== r.text) el.textContent = r.text;
       el.setAttribute('aria-posinset', String(r.row + 1));
       el.setAttribute('aria-setsize', String(total));
       el.setAttribute('aria-selected', String(r.selected));
       if (r.selected) active = el.id;
     }
-    this.el.style.height = `${total * this.rowHeight}px`;
+    this.el.style.height = `${height}px`;
     if (active) this.el.setAttribute('aria-activedescendant', active);
     else this.el.removeAttribute('aria-activedescendant');
   }

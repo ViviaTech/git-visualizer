@@ -185,7 +185,11 @@ export function App() {
   };
   useEffect(askCompare, [compareKey]);
 
+  /** The selection right now, also before the page has caught up: keys can come faster than that. */
+  const selectedNow = useRef(selected);
+  selectedNow.current = selected;
   const select = useCallback((i: number) => {
+    selectedNow.current = i;
     setSelected(i);
     setCompare(-1);
   }, []);
@@ -288,6 +292,8 @@ export function App() {
           setMenu({ target, x, y });
         },
         onOpenChanges: () => post({ type: 'openChanges' }),
+        onCopy: (i) => post({ type: 'copy', text: graphRef.current!.commits[i].hash, label: 'hash' }),
+        onHover: setHover,
         onNeed: (hashes, people) => {
           if (hashes.length) post({ type: 'stats', hashes });
           if (people.length) post({ type: 'avatars', people });
@@ -299,6 +305,7 @@ export function App() {
     if (selected >= 0) v.scrollToCommit(selected, false);
     return () => {
       v.dispose();
+      setHover(null);
       list.current = null;
     };
   }, [isList]);
@@ -489,7 +496,7 @@ export function App() {
 
   /** Arrow keys: one row in the list, or one commit along the branch in the galaxy. */
   const step = (delta: number) => {
-    const next = (isGalaxy ? galaxy.current?.neighbour(selected, -delta) : list.current?.neighbour(selected, delta)) ?? -1;
+    const next = (isGalaxy ? galaxy.current?.neighbour(selectedNow.current, -delta) : list.current?.neighbour(selectedNow.current, delta)) ?? -1;
     if (next >= 0) goToCommit(next);
   };
   /** The next new commit further down, starting over at the end. */
@@ -593,7 +600,7 @@ export function App() {
     ...(settings.view === 'map' ? [{ label: settings.shorten ? 'Draw long lines in full' : 'Shorten long lines', icon: 'scissors', run: () => update({ shorten: !settings.shorten }) }] : []),
     { label: 'Refresh', icon: 'refresh', run: () => post({ type: 'refresh' }) },
     'sep',
-    { label: isGalaxy ? 'How to read the galaxy' : 'How to read the map', icon: 'help', hint: '?', run: () => setHelp(true) },
+    { label: `How to read the ${settings.view}`, icon: 'help', hint: '?', run: () => setHelp(true) },
   ];
 
   // --- Keyboard ---------------------------------------------------------------------------
@@ -706,6 +713,7 @@ export function App() {
               : undefined
           }
           pull={matched.get(graph.commits[selected].chain)}
+          photo={avatars.get(personKey(graph.commits[selected].author, graph.commits[selected].email))}
           onClose={() => setSelected(-1)}
           onGoTo={goToCommit}
           onFocus={(i) => focusChain(i)}
@@ -852,7 +860,7 @@ export function App() {
             <button class="icon-btn" title="Refresh" aria-label="Refresh" onClick={() => post({ type: 'refresh' })}>
               <Icon name="refresh" />
             </button>
-            <button class="icon-btn" title={isGalaxy ? 'How to read the galaxy (?)' : 'How to read the map (?)'} aria-label="Help" onClick={() => setHelp(true)}>
+            <button class="icon-btn" title={`How to read the ${settings.view} (?)`} aria-label="Help" onClick={() => setHelp(true)}>
               <Icon name="help" />
             </button>
           </div>
@@ -1027,7 +1035,7 @@ export function App() {
 
       {more && <ContextMenu x={more.x} y={more.y} items={moreMenu()} onClose={() => setMore(null)} />}
 
-      {help && <Help galaxy={isGalaxy} pulls={!!pullStars.numbers} onClose={() => setHelp(false)} />}
+      {help && <Help view={settings.view} pulls={!!pullStars.numbers} onClose={() => setHelp(false)} />}
     </div>
   );
 }

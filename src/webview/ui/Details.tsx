@@ -16,6 +16,8 @@ interface Props {
   onClose(): void;
   onGoTo(commit: number): void;
   onFocus(chain: number): void;
+  /** The author's GitHub photo, when there is one. */
+  photo?: string | null;
   /** Open pull request on this commit's branch. */
   pull?: { number: number; title: string; url: string };
   /** This commit is a whole pull request, squashed. */
@@ -34,7 +36,7 @@ interface Squashed {
 /** Original commits listed before a link to the rest. */
 const LISTED = 12;
 
-export function Details({ data, colors, index, details, error, onRetry, onClose, onGoTo, onFocus, pull, squashed }: Props) {
+export function Details({ data, colors, index, details, error, onRetry, onClose, onGoTo, onFocus, photo, pull, squashed }: Props) {
   const c = data.commits[index];
   const ch = data.chains[c.chain];
   const refs = data.refs.filter((r) => r.commit === index && !(r.name === ch.name && ch.tip === index));
@@ -57,7 +59,7 @@ export function Details({ data, colors, index, details, error, onRetry, onClose,
         <h2 class="d-title">{(squashed ? pullTitle(c.subject) : c.subject) || '(no message)'}</h2>
         <div class="d-person">
           <span class="avatar" style={{ background: `hsl(${hue} 55% 45% / .22)`, color: `hsl(${hue} 60% 62%)` }}>
-            {initials(c.author)}
+            {photo ? <img src={photo} alt="" referrerpolicy="no-referrer" /> : initials(c.author)}
           </span>
           <div>
             <div class="d-name">{c.author}</div>
