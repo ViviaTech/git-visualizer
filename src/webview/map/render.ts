@@ -1,18 +1,22 @@
 /**
- * Draws one frame of the map. Only what is on screen is drawn. How much
- * detail shows depends on the zoom: far out, branch lines and names; closer,
- * commits; close up, commit messages too.
+ * Draws one frame of the map. Only what is on screen is drawn.
  *
- * The newest commit is on the left and time runs right into the past.
+ * Main runs through the middle. Finished branches are quiet arches above it,
+ * open work hangs below in full colour. The newest commit is on the left and
+ * time runs right into the past, so every open branch ends on the left, with its
+ * name in front of it and the face of whoever made the last commit.
  */
+import { initials, relTime, shortTime } from '../ui/format';
 import type { Camera } from './camera';
-import { COL_W, LANE_H, type Model } from './model';
-import { inkOn, quietInk, quietPlate, withAlpha, type Theme } from './theme';
+import { COL_W, ROW_DONE, ROW_OPEN, type Model } from './model';
+import { blend, inkOn, withAlpha, type Theme } from './theme';
+import { TIMELINE_H, drawBands, drawTimeline } from './timeline';
 
-export const TIMELINE_H = 30;
-const LABEL_H = 20;
-/** Screen pixels a cut line still shows, and the curl at its far end. */
-const CURL = 11;
+/** Room under the dates for tags, when there are any. */
+const TAGS_H = 24;
+const FACE_R = 10;
+/** The little hook where a cut line would have joined another branch. */
+const CURL = 9;
 
 export interface Rect {
   x: number;
@@ -24,6 +28,11 @@ export interface Rect {
 export interface LabelHit {
   box: Rect;
   chain: number;
+}
+
+export interface TagHit {
+  box: Rect;
+  commit: number;
 }
 
 /** A clickable end of a cut line. `target` is the commit at the other end. */
@@ -40,6 +49,8 @@ export interface FrameState {
   hoverChain: number;
   selected: number;
   hover: number;
+  /** Commit whose tag is under the mouse, or -1. */
+  hoverTag: number;
   hidden: Set<number>;
   dimMerged: boolean;
   /** Second commit of a comparison, or -1. */
@@ -55,47 +66,33 @@ export interface FrameState {
   uncommitted: number;
   hoverStub: Stub | null;
   axisActive: boolean;
-  /** Screen areas covered by controls, where labels must not go. */
-  reserved: Rect[];
+  /** The photo of whoever made a commit, or null for initials. */
+  photo(commit: number): HTMLImageElement | null;
 }
 
 export interface FrameResult {
   labels: LabelHit[];
   stubs: Stub[];
-  shown: number;
+  tags: TagHit[];
   /** Where to put the glow around HEAD, when it is on screen. */
   head: { x: number; y: number; r: number; color: string } | null;
-  level: 'lines' | 'commits' | 'messages';
   /** Where the "uncommitted changes" marker was drawn, for clicks. */
   work: Rect | null;
 }
 
-export const DOTS_AT = 5 / COL_W;
-export const MESSAGES_AT = 40 / COL_W;
+/** From this zoom on there is room for commits, and for their messages. */
+export const DOTS_AT = 6 / COL_W;
+export const MESSAGES_AT = 88 / COL_W;
 
-class Placer {
-  rects: Rect[];
-  constructor(reserved: Rect[]) {
-    this.rects = [...reserved];
-  }
-  free(r: Rect, pad = 3): boolean {
-    for (const p of this.rects) {
-      if (r.x < p.x + p.w + pad && r.x + r.w + pad > p.x && r.y < p.y + p.h + pad && r.y + r.h + pad > p.y) return false;
-    }
-    return true;
-  }
-  add(r: Rect): void {
-    this.rects.push(r);
-  }
-}
-
-function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
+function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number | number[]): void {
   ctx.beginPath();
   if (ctx.roundRect) ctx.roundRect(x, y, w, h, r);
   else ctx.rect(x, y, w, h);
 }
 
-export function truncate(ctx: CanvasRenderingContext2D, text: string, max: number): string {
+type Measure = Pick<CanvasRenderingContext2D, 'measureText'>;
+
+export function truncate(ctx: Measure, text: string, max: number): string {
   if (ctx.measureText(text).width <= max) return text;
   let lo = 0;
   let hi = text.length;
@@ -104,579 +101,533 @@ export function truncate(ctx: CanvasRenderingContext2D, text: string, max: numbe
     if (ctx.measureText(text.slice(0, mid) + '…').width <= max) lo = mid;
     else hi = mid - 1;
   }
-  return text.slice(0, lo) + '…';
+  return text.slice(0, lo).trimEnd() + '…';
 }
 
-// --- Timeline ----------------------------------------------------------------------
-
-type Unit = 'day' | 'week' | 'month' | 'year';
-
-function bucketOf(t: number, unit: Unit): string {
-  const d = new Date(t * 1000);
-  if (unit === 'day') return d.toDateString();
-  if (unit === 'week') {
-    const s = new Date(d);
-    s.setDate(d.getDate() - ((d.getDay() + 6) % 7));
-    return s.toDateString();
+/** Breaks a commit message over a few short lines. The last one ends in "…" when there is more. */
+export function wrap(ctx: Measure, text: string, width: number, lines: number): string[] {
+  const out: string[] = [];
+  let rest = text.trim();
+  while (rest && out.length < lines) {
+    if (out.length === lines - 1 || ctx.measureText(rest).width <= width) {
+      out.push(truncate(ctx, rest, width));
+      break;
+    }
+    const words = rest.split(' ');
+    let line = words[0];
+    let n = 1;
+    while (n < words.length && ctx.measureText(`${line} ${words[n]}`).width <= width) line += ` ${words[n++]}`;
+    out.push(truncate(ctx, line, width));
+    rest = words.slice(n).join(' ');
   }
-  if (unit === 'month') return `${d.getFullYear()}-${d.getMonth()}`;
-  return `${d.getFullYear()}`;
+  return out;
 }
 
-function labelOf(t: number, unit: Unit): string {
-  const d = new Date(t * 1000);
-  const today = new Date();
-  if (unit === 'day') {
-    if (d.toDateString() === today.toDateString()) return 'Today';
-    const y = new Date(today);
-    y.setDate(today.getDate() - 1);
-    if (d.toDateString() === y.toDateString()) return 'Yesterday';
-    return d.toLocaleDateString('en', { day: 'numeric', month: 'short', year: d.getFullYear() === today.getFullYear() ? undefined : 'numeric' });
-  }
-  if (unit === 'week') {
-    const s = new Date(d);
-    s.setDate(d.getDate() - ((d.getDay() + 6) % 7));
-    return 'Week of ' + s.toLocaleDateString('en', { day: 'numeric', month: 'short' });
-  }
-  if (unit === 'month') return d.toLocaleDateString('en', { month: 'short', year: 'numeric' });
-  return String(d.getFullYear());
-}
-
-// --- Frame -----------------------------------------------------------------------
+/** Full versions are landmarks: "v1.2.0". "v1.2.0-beta.3" matters less. */
+export const isRelease = (tag: string) => /^\D*\d+(\.\d+)*$/.test(tag);
 
 export function drawFrame(ctx: CanvasRenderingContext2D, W: number, H: number, cam: Camera, theme: Theme, model: Model, s: FrameState): FrameResult {
-  const { data, colors, laneOf, byGen, X, Y } = model;
-  const kx = cam.kx;
-  const ky = cam.ky;
-  const sx = (x: number) => x * kx + cam.tx;
-  const sy = (y: number) => y * ky + cam.ty;
-  const result: FrameResult = { labels: [], stubs: [], shown: 0, head: null, level: 'lines', work: null };
+  const { data, states } = model;
+  const { chains, commits } = data;
+  const col = COL_W * cam.kx;
+  const sx = (gen: number) => (data.maxGen - gen) * col + cam.tx;
+  const yOf = (chain: number) => model.y[chain] * cam.ky + cam.ty;
+  const result: FrameResult = { labels: [], stubs: [], tags: [], head: null, work: null };
+  const font = theme.font;
 
   ctx.clearRect(0, 0, W, H);
-  if (data.commits.length === 0) return result;
+  if (!commits.length) return result;
+  const timeline = { W, H, cam, theme, model };
+  drawBands(ctx, timeline);
 
-  // Visible generations: screen x = (maxGen - gen) * COL_W * kx + tx.
-  const genAt = (px: number) => data.maxGen - (px - cam.tx) / (COL_W * kx);
-  const gHi = Math.min(data.maxGen, Math.ceil(genAt(-40)) + 2);
-  const gLo = Math.max(0, Math.floor(genAt(W + 40)) - 2);
-  const laneVisible = (lane: number) => {
-    const y = sy(Y(lane));
-    return y > TIMELINE_H - LANE_H * ky && y < H + LANE_H * ky;
-  };
+  // Generations on screen: x = (maxGen - gen) * col + tx.
+  const gHi = Math.min(data.maxGen, Math.ceil(data.maxGen - (-60 - cam.tx) / col));
+  const gLo = Math.max(0, Math.floor(data.maxGen - (W + 60 - cam.tx) / col));
+  const rowPx = ROW_OPEN * cam.ky;
+  const donePx = ROW_DONE * cam.ky;
+  const showDots = cam.kx >= DOTS_AT;
 
-  const chains = data.chains;
-  const dim = s.focus >= 0 ? s.focus : s.hoverChain;
-  const chainAlpha = (i: number) => {
-    if (dim >= 0) return i === dim ? 1 : s.focus >= 0 ? 0.1 : 0.28;
-    return s.dimMerged && chains[i].merged && !chains[i].isMain ? 0.4 : 1;
-  };
-  // Filtering by author fades branches with none of their commits.
-  const alpha = (i: number) => chainAlpha(i) * (s.chainMask && !s.chainMask[i] ? 0.3 : 1);
-  const commitAlpha = (i: number, chain: number) => (s.authorMask && !s.authorMask[i] ? Math.min(0.16, alpha(chain)) : alpha(chain));
-  const scale = Math.max(0.55, Math.min(1, Math.sqrt(Math.min(kx, ky)) + 0.3));
-  const width = (i: number) => (chains[i].isMain ? 3.4 : chains[i].merged ? 2 : 2.6) * scale * (chains[i].isHead ? 1.15 : 1);
-  const r = Math.max(2, Math.min(6, 3.6 * Math.sqrt(Math.min(kx, 1.6))));
+  // --- What stands out, and what steps back ------------------------------------------
+  const isDone = (i: number) => states[i] === 'merged' || states[i] === 'loose';
+  const picked = s.selected >= 0 ? commits[s.selected].chain : -1;
+  const strong = (i: number) => i === s.hoverChain || i === s.focus || i === picked;
+  const inks = model.colors.map((c, i) => (s.dimMerged && isDone(i) && !strong(i) ? blend(blend(c, theme.muted, 0.45), theme.bg, 0.5) : c));
+  const color = (i: number) => inks[i];
+  const alpha = (i: number) => (s.focus >= 0 && i !== s.focus && i !== s.hoverChain ? (chains[i].isMain ? 0.4 : 0.13) : 1) * (s.chainMask && !s.chainMask[i] ? 0.25 : 1);
+  const commitAlpha = (i: number) => (s.authorMask && !s.authorMask[i] ? Math.min(0.16, alpha(commits[i].chain)) : alpha(commits[i].chain));
+  // Zoomed far out many lines share little room, so they get thinner.
+  const thin = Math.max(0.55, Math.min(1, 0.45 + cam.kx));
+  const width = (i: number) => (chains[i].isMain ? 2.5 + 2 * thin : (isDone(i) ? 1.5 : 2.5) * thin) + (strong(i) && !chains[i].isMain ? 1 : 0);
+  // Finished branches at the bottom, then open work, then what you point at, then main. Closer to main goes on top.
+  const depth = (i: number) => (chains[i].isMain ? 1e9 : strong(i) ? 5e8 : (isDone(i) ? -1e8 : 0) - Math.abs(model.y[i]));
+  const order = chains
+    .map((_, i) => i)
+    .filter((i) => !s.hidden.has(i))
+    .sort((a, b) => depth(a) - depth(b));
 
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-
-  // --- Timeline buckets (needed first, for the grid lines behind everything) ---
-  const span = Math.max(1, data.genTime[data.maxGen] - data.genTime[0]);
-  const secPerGen = span / Math.max(1, data.maxGen);
-  const pxPerDay = COL_W * kx * (86400 / secPerGen);
-  const unit: Unit = pxPerDay > 55 ? 'day' : pxPerDay * 7 > 60 ? 'week' : pxPerDay * 30 > 60 ? 'month' : 'year';
-  const ticks: { x: number; g: number }[] = [];
-  {
-    let prev = '';
-    for (let g = gHi; g >= gLo; g--) {
-      const b = bucketOf(data.genTime[g], unit);
-      if (b !== prev) {
-        // Boundary sits halfway to the newer neighbour.
-        ticks.push({ x: g === gHi ? sx(X(g)) : sx(X(g)) - (COL_W * kx) / 2, g });
-        prev = b;
-      }
-    }
-  }
-  ctx.strokeStyle = theme.faint;
-  ctx.lineWidth = 1;
-  ctx.setLineDash([2, 4]);
-  for (const t of ticks.slice(1)) {
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  const dot = (x: number, y: number, radius: number) => {
     ctx.beginPath();
-    ctx.moveTo(Math.round(t.x) + 0.5, TIMELINE_H);
-    ctx.lineTo(Math.round(t.x) + 0.5, H);
-    ctx.stroke();
-  }
-  ctx.setLineDash([]);
+    ctx.arc(x, y, radius, 0, Math.PI * 2);
+  };
 
-  // --- Chain lines ---------------------------------------------------------------
-  chains.forEach((ch, i) => {
-    if (s.hidden.has(i)) return;
-    const gNew = data.commits[ch.tip].gen;
-    const gOld = data.commits[ch.first].gen;
-    if (gNew < gLo || gOld > gHi || !laneVisible(ch.lane) || ch.size < 2) return;
-    const y = sy(Y(ch.lane));
+  // --- Lines ---------------------------------------------------------------------------
+  const bend = Math.max(3, Math.min(13, col / 2));
+  /** Long branches keep round corners, also from far away. */
+  const bendOf = (i: number) => Math.max(bend, Math.min(8, ((chains[i].end - chains[i].start) * col) / 4));
+
+  /**
+   * From the commit at (x1, y1) round two corners to the commit at (x2, y2), on its left.
+   * The part between the rows runs next to the older commit, or to the newer one.
+   */
+  const elbow = (x1: number, y1: number, x2: number, y2: number, nextToOlder: boolean, r = bend) => {
+    r = Math.min(r, Math.abs(y2 - y1) / 2);
+    const dir = Math.sign(y2 - y1);
+    const v = nextToOlder ? x1 - r : x2 + r;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    if (!nextToOlder) ctx.lineTo(Math.min(x1, v + r), y1);
+    ctx.quadraticCurveTo(v, y1, v, y1 + r * dir);
+    ctx.lineTo(v, y2 - r * dir);
+    ctx.quadraticCurveTo(v, y2, v - r, y2);
+    ctx.lineTo(Math.min(x2, v - r), y2);
+    ctx.stroke();
+  };
+
+  const drawLink = (k: number, i: number) => {
+    const e = data.edges[k];
+    const other = e.merge ? commits[e.c].chain : commits[e.p].chain;
+    if (s.hidden.has(other)) return;
+    const xp = sx(commits[e.p].gen);
+    const xc = sx(commits[e.c].gen);
+    if (xp < -60 || xc > W + 60) return;
+    const yp = yOf(commits[e.p].chain);
+    const yc = yOf(commits[e.c].chain);
+    if ((yp < 0 && yc < 0) || (yp > H && yc > H)) return;
+    const c = color(i);
+
+    // A merge halfway a branch only shares what is there so far. Main going into a branch says least of all.
+    const { isMain } = chains[i];
+    if (e.merge && (isMain || chains[i].tip !== e.p)) {
+      const lit = strong(other) || (strong(i) && !isMain);
+      if ((isMain || !showDots) && !lit) return;
+      ctx.globalAlpha = Math.min(alpha(i), alpha(other)) * (lit ? 0.9 : 0.4);
+      ctx.strokeStyle = isMain ? theme.muted : c;
+      ctx.lineWidth = 1.2;
+      elbow(xp, yp, xc, yc, false);
+      return;
+    }
+
     ctx.globalAlpha = alpha(i);
-    ctx.strokeStyle = colors[i];
+    ctx.lineWidth = width(i);
+    if (!e.cut) {
+      // The way to main only connects. It passes other branches, so it is quieter than the branch itself.
+      if (!isDone(i) && !strong(i)) {
+        ctx.strokeStyle = blend(c, theme.bg, 0.5);
+        ctx.lineWidth = width(i) * 0.75;
+      } else ctx.strokeStyle = c;
+      elbow(xp, yp, xc, yc, !e.merge, bendOf(i));
+      return;
+    }
+
+    // Cut: the branch fades out in its own row, and a small hook marks the far end.
+    const tail = Math.max(18, 2 * col);
+    const [x1, x2, y] = e.merge ? [xp, xp - tail, yp] : [xc, xc + tail, yc];
+    const fade = ctx.createLinearGradient(x1, y, x2, y);
+    fade.addColorStop(0, c);
+    fade.addColorStop(1, withAlpha(c, 0));
+    ctx.strokeStyle = fade;
+    ctx.beginPath();
+    ctx.moveTo(x1, y);
+    ctx.lineTo(x2, y);
+    ctx.stroke();
+    if (!showDots) return;
+    const [hx, hy, dx] = e.merge ? [xc, yc, CURL] : [xp, yp, -CURL];
+    const dir = Math.sign(e.merge ? yp - yc : yc - yp) || 1;
+    ctx.strokeStyle = c;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(hx, hy);
+    ctx.quadraticCurveTo(hx + dx, hy, hx + dx, hy + CURL * dir);
+    ctx.stroke();
+    ctx.fillStyle = c;
+    for (const [px, py] of [[x2, y], [hx + dx, hy + CURL * dir]]) {
+      dot(px, py, 2.2);
+      ctx.fill();
+    }
+    result.stubs.push({ x: x2, y, chain: i, target: e.merge ? e.c : e.p, kind: e.merge ? 'merge' : 'fork' });
+    result.stubs.push({ x: hx + dx, y: hy + CURL * dir, chain: i, target: e.merge ? e.p : e.c, kind: e.merge ? 'mergeEnd' : 'forkEnd' });
+  };
+
+  for (const i of order) {
+    for (const k of model.links[i]) drawLink(k, i);
+    const y = yOf(i);
+    // Up to the corners, which may be a little further in than the first and last commit.
+    const x1 = Math.max(sx(commits[chains[i].tip].gen), model.turnsOut[i] ? sx(chains[i].end) + 2 * bendOf(i) : -Infinity);
+    const x2 = Math.min(sx(commits[chains[i].first].gen), model.turnsIn[i] ? sx(chains[i].start) - 2 * bendOf(i) : Infinity);
+    if (y < TIMELINE_H - 20 || y > H + 20 || x2 < -20 || x1 > W + 20 || x2 <= x1) continue;
+    ctx.globalAlpha = alpha(i);
+    ctx.strokeStyle = color(i);
     ctx.lineWidth = width(i);
     ctx.beginPath();
-    ctx.moveTo(Math.max(-20, sx(X(gNew))), y);
-    ctx.lineTo(Math.min(W + 20, sx(X(gOld))), y);
+    ctx.moveTo(Math.max(-20, x1), y);
+    ctx.lineTo(Math.min(W + 20, x2), y);
     ctx.stroke();
-  });
-
-  // --- Forks and merges ------------------------------------------------------------
-  const bend = Math.max(22, COL_W * 1.4 * kx);
-  for (const e of data.edges) {
-    const pc = data.commits[e.p].chain;
-    const cc = data.commits[e.c].chain;
-    const owner = e.merge ? pc : cc;
-    if (s.hidden.has(owner)) continue;
-    const gp = data.commits[e.p].gen;
-    const gc = data.commits[e.c].gen;
-    const stub = 3;
-    if (gc < gLo - stub || gp > gHi + stub) continue;
-    const lp = laneOf[e.p];
-    const lc = laneOf[e.c];
-    const yp = sy(Y(lp));
-    const yc = sy(Y(lc));
-    if ((yp < 0 && yc < 0) || (yp > H && yc > H)) continue;
-    const xp = sx(X(gp));
-    const xc = sx(X(gc));
-    const a = alpha(owner);
-    const col = colors[owner];
-    ctx.lineWidth = width(owner);
-
-    if (!e.cut) {
-      const d = Math.min(bend, xp - xc);
-      ctx.globalAlpha = a;
-      ctx.strokeStyle = col;
-      ctx.beginPath();
-      if (e.merge) {
-        ctx.moveTo(xp, yp);
-        ctx.lineTo(xc + d, yp);
-        ctx.bezierCurveTo(xc + d / 2, yp, xc + d / 2, yc, xc, yc);
-      } else {
-        ctx.moveTo(xp, yp);
-        ctx.bezierCurveTo(xp - d / 2, yp, xp - d / 2, yc, xp - d, yc);
-        ctx.lineTo(xc, yc);
-      }
-      ctx.stroke();
-      continue;
-    }
-
-    // Cut: a fading stub in the branch's lane, and a little curl at the far end.
-    const fade = (x1: number, x2: number, y: number) => {
-      const g = ctx.createLinearGradient(x1, y, x2, y);
-      g.addColorStop(0, withAlpha(col, a));
-      g.addColorStop(1, withAlpha(col, 0));
-      ctx.globalAlpha = 1;
-      ctx.strokeStyle = g;
-      ctx.beginPath();
-      ctx.moveTo(x1, y);
-      ctx.lineTo(x2, y);
-      ctx.stroke();
-    };
-    const curl = (x: number, y: number, dx: number, dir: number) => {
-      ctx.globalAlpha = a;
-      ctx.strokeStyle = col;
-      ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.quadraticCurveTo(x + dx, y, x + dx, y + CURL * dir);
-      ctx.stroke();
-      ctx.fillStyle = col;
-      ctx.beginPath();
-      ctx.arc(x + dx, y + CURL * dir, 2.6, 0, Math.PI * 2);
-      ctx.fill();
-    };
-    const tail = Math.max(18, stub * COL_W * kx);
-    if (e.merge) {
-      // Stub leaves the merged branch going left (towards the merge, which is newer).
-      const xs = xp - tail;
-      fade(xp, xs, yp);
-      ctx.globalAlpha = a * 0.85;
-      ctx.strokeStyle = col;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(xs + 5, yp - 4);
-      ctx.lineTo(xs, yp);
-      ctx.lineTo(xs + 5, yp + 4);
-      ctx.stroke();
-      ctx.lineWidth = width(owner);
-      curl(xc, yc, CURL, Math.sign(yp - yc) || 1);
-      result.stubs.push({ x: xs, y: yp, chain: owner, target: e.c, kind: 'merge' });
-      result.stubs.push({ x: xc + CURL, y: yc + CURL * (Math.sign(yp - yc) || 1), chain: owner, target: e.p, kind: 'mergeEnd' });
-    } else {
-      // Stub runs right from the branch's first commit (towards the older fork point).
-      const xs = xc + tail;
-      fade(xc, xs, yc);
-      curl(xp, yp, -CURL, Math.sign(yc - yp) || 1);
-      result.stubs.push({ x: xs, y: yc, chain: owner, target: e.p, kind: 'fork' });
-      result.stubs.push({ x: xp - CURL, y: yp + CURL * (Math.sign(yc - yp) || 1), chain: owner, target: e.c, kind: 'forkEnd' });
-    }
   }
 
-  // Highlight the connection behind a hovered stub.
+  // The connection behind a hovered stub.
   if (s.hoverStub) {
-    const t = s.hoverStub.target;
+    const t = commits[s.hoverStub.target];
     ctx.globalAlpha = 1;
     ctx.setLineDash([4, 5]);
     ctx.lineWidth = 1.5;
-    ctx.strokeStyle = colors[s.hoverStub.chain];
+    ctx.strokeStyle = model.colors[s.hoverStub.chain];
     ctx.beginPath();
     ctx.moveTo(s.hoverStub.x, s.hoverStub.y);
-    ctx.lineTo(sx(X(data.commits[t].gen)), sy(Y(laneOf[t])));
+    ctx.lineTo(sx(t.gen), yOf(t.chain));
     ctx.stroke();
     ctx.setLineDash([]);
   }
 
-  // --- Commits ---------------------------------------------------------------------
-  const showDots = kx >= DOTS_AT;
-  result.level = kx >= MESSAGES_AT && ky >= 0.9 ? 'messages' : showDots ? 'commits' : 'lines';
+  // --- Commits -----------------------------------------------------------------------------
+  const r = Math.max(2, Math.min(4.6, 3.6 * Math.sqrt(cam.kx)));
+  const sizeOf = (i: number) => {
+    const { chain, parents } = commits[i];
+    const merge = parents.length > 1;
+    const big = i === s.hover || i === s.selected || i === s.compare;
+    return (chains[chain].isMain ? (merge ? 4.6 : big ? 3 : 1.6) : isDone(chain) ? 0.75 * r : r) * (big ? 1.35 : 1);
+  };
   if (showDots) {
     for (let g = gLo; g <= gHi; g++) {
-      for (const i of byGen[g]) {
-        const c = data.commits[i];
+      for (const i of model.byGen[g]) {
+        const c = commits[i];
         if (s.hidden.has(c.chain)) continue;
-        const y = sy(Y(laneOf[i]));
+        const y = yOf(c.chain);
         if (y < TIMELINE_H - 10 || y > H + 10) continue;
-        const x = sx(X(g));
-        ctx.globalAlpha = commitAlpha(i, c.chain);
-        const big = i === s.selected || i === s.hover || i === s.compare;
-        const rr = big ? r * 1.4 : r;
-        ctx.beginPath();
-        ctx.arc(x, y, rr, 0, Math.PI * 2);
-        if (c.parents.length > 1) {
+        const x = sx(g);
+        const { isMain } = chains[c.chain];
+        const merge = c.parents.length > 1;
+        const size = sizeOf(i);
+        // On main a commit is a notch in the line, and a merge an open station.
+        if (merge || (!isMain && col >= 11)) {
+          ctx.globalAlpha = 1;
+          dot(x, y, size + (isMain ? 0 : 1.5));
           ctx.fillStyle = theme.bg;
           ctx.fill();
-          ctx.lineWidth = Math.max(1.6, r * 0.55);
-          ctx.strokeStyle = colors[c.chain];
+        }
+        ctx.globalAlpha = commitAlpha(i);
+        dot(x, y, size);
+        if (merge) {
+          ctx.lineWidth = isMain ? 2.2 : 1.7;
+          ctx.strokeStyle = color(c.chain);
           ctx.stroke();
-        } else {
-          ctx.fillStyle = colors[c.chain];
+        } else if (!isMain || col > 9) {
+          ctx.fillStyle = isMain ? 'rgba(255,255,255,0.85)' : color(c.chain);
           ctx.fill();
-          // A ring in the background colour makes lines look like they pass behind.
-          ctx.lineWidth = Math.min(2, r * 0.45);
-          ctx.strokeStyle = theme.bg;
-          ctx.stroke();
-        }
-        if (i === s.selected || i === s.compare) {
-          ctx.globalAlpha = 1;
-          ctx.beginPath();
-          ctx.arc(x, y, rr + 3.5, 0, Math.PI * 2);
-          ctx.lineWidth = 1.6;
-          ctx.strokeStyle = i === s.selected ? theme.fg : theme.accent;
-          if (i === s.compare) ctx.setLineDash([3, 2.5]);
-          ctx.stroke();
-          ctx.setLineDash([]);
         }
       }
     }
   }
 
-  // --- New since the last visit: a ring, also when the commits themselves are too small to draw ---
-  if (s.fresh) {
-    const rr = showDots ? r + 3 : 3.5;
+  // --- Names, and who made the last commit ---------------------------------------------------
+  const halo = (text: string, x: number, y: number, ink: string) => {
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = theme.bg;
+    ctx.strokeText(text, x, y);
+    ctx.fillStyle = ink;
+    ctx.fillText(text, x, y);
+  };
+  const face = (i: number, x: number, y: number, c: string) => {
     ctx.globalAlpha = 1;
-    ctx.lineWidth = 1.5;
-    ctx.strokeStyle = theme.accent;
-    ctx.beginPath();
-    for (let g = gLo; g <= gHi; g++) {
-      for (const i of byGen[g]) {
-        if (!s.fresh[i] || i === s.selected || i === data.head || s.hidden.has(data.commits[i].chain)) continue;
-        const x = sx(X(g));
-        const y = sy(Y(laneOf[i]));
-        ctx.moveTo(x + rr, y);
-        ctx.arc(x, y, rr, 0, Math.PI * 2);
+    dot(x, y, FACE_R + 2);
+    ctx.fillStyle = theme.bg;
+    ctx.fill();
+    ctx.globalAlpha = commitAlpha(i);
+    const img = s.photo(i);
+    dot(x, y, FACE_R);
+    if (img) {
+      ctx.save();
+      ctx.clip();
+      ctx.drawImage(img, x - FACE_R, y - FACE_R, FACE_R * 2, FACE_R * 2);
+      ctx.restore();
+      dot(x, y, FACE_R);
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = c;
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = c;
+      ctx.fill();
+      ctx.font = `700 8.5px ${font}`;
+      ctx.fillStyle = inkOn(c);
+      ctx.textAlign = 'center';
+      ctx.fillText(initials(commits[i].author), x, y + 0.5);
+      ctx.textAlign = 'left';
+    }
+  };
+  const pill = (text: string, x: number, y: number, w: number, fill: string, ink: string) => {
+    roundRect(ctx, x, y - 7.5, w, 15, 4);
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.fillStyle = ink;
+    ctx.fillText(text, x + 4.5, y + 0.5);
+  };
+  const green = theme.dark ? '#56d364' : '#1a7f37';
+
+  /** Size of the faces, for the rings around them. */
+  const tipR = new Map<number, number>();
+
+  /** Name, pull request and distance to main, in front of the branch. False when that doesn't fit. */
+  const nameInFront = (i: number, tipX: number, y: number): boolean => {
+    const ch = chains[i];
+    const withFace = rowPx >= 24;
+    const lead = withFace ? FACE_R + 8 : r + 7;
+    const avail = Math.min(tipX - lead - 8, model.room[i] * col - lead - 4);
+    if (avail < 40) return false;
+    const pr = s.pulls.has(i) ? `#${s.pulls.get(i)}` : '';
+    ctx.font = `600 10.5px ${font}`;
+    const prW = pr ? ctx.measureText(pr).width + 14 : 0;
+    const headW = ch.isHead ? ctx.measureText('HEAD').width + 14 : 0;
+    ctx.font = `${ch.isMain || ch.isHead ? 700 : 600} ${withFace ? 12.5 : 11}px ${font}`;
+    const forName = Math.min(230, avail - prW - headW);
+    if (forName < Math.min(54, ctx.measureText(ch.name).width)) return false;
+    const name = truncate(ctx, ch.name, forName);
+    const nameW = ctx.measureText(name).width;
+    const right = tipX - lead;
+    let left = right - nameW - prW - headW;
+    const c = color(i);
+    const two = rowPx >= 32;
+    const ny = two ? y - 7 : y;
+    ctx.globalAlpha = alpha(i);
+    halo(name, left, ny, theme.fg);
+    ctx.font = `600 10.5px ${font}`;
+    if (pr) pill(pr, left + nameW + 5, ny, prW - 5, blend(green, theme.bg, 0.16), green);
+    if (ch.isHead) pill('HEAD', right - headW + 5, ny, headW - 5, c, inkOn(c));
+    if (two) {
+      const far = model.distances.of(i);
+      const { time } = commits[ch.tip];
+      const count = (n: number, word: string) => (n ? [`${n.toLocaleString('en')} ${word}`] : []);
+      const what = ch.isMain ? `${ch.size.toLocaleString('en')} commits` : far ? [...count(far.ahead, 'ahead'), ...count(far.behind, 'behind')].join(', ') : '';
+      ctx.font = `11px ${font}`;
+      // As much as fits: how far from main matters more than when.
+      const meta = [what && `${what} · ${shortTime(time)}`, what, relTime(time)].find((t) => t && ctx.measureText(t).width <= avail);
+      if (meta) {
+        const w = ctx.measureText(meta).width;
+        halo(meta, right - w, y + 9, theme.muted);
+        left = Math.min(left, right - w);
       }
     }
-    ctx.stroke();
+    if (withFace) {
+      face(ch.tip, tipX, y, c);
+      tipR.set(ch.tip, FACE_R);
+    }
+    result.labels.push({ box: { x: left - 4, y: ny - 10, w: right - left + 6, h: two ? 30 : 20 }, chain: i });
+    return true;
+  };
+
+  /** Above the line: finished branches, and those whose tip is off to the left. The name stays in view. */
+  const nameAbove = (i: number, tipX: number, y: number): void => {
+    const ch = chains[i];
+    const done = isDone(i);
+    if (done ? donePx < 19 : rowPx < 22) return;
+    const x = Math.max(10, done ? sx(Math.max(ch.end, commits[ch.tip].gen)) + bendOf(i) * 2 : tipX + r + 4);
+    const space = Math.min(sx(ch.start) - 2 * bendOf(i), W) - x + (done ? 4 : -4);
+    if (space < 44) return;
+    ctx.font = `${ch.isMain ? 700 : done ? 400 : 600} ${done ? 11 : 12}px ${font}`;
+    const extra = ch.isHead ? ' (HEAD)' : s.pulls.has(i) ? ` #${s.pulls.get(i)}` : '';
+    const text = truncate(ctx, ch.name + extra, Math.min(space, 260));
+    const ty = y - (done ? 9 : 13);
+    ctx.globalAlpha = alpha(i);
+    halo(text, x, ty, done && !strong(i) ? theme.muted : theme.fg);
+    result.labels.push({ box: { x: x - 3, y: ty - 8, w: ctx.measureText(text).width + 6, h: 15 }, chain: i });
+  };
+
+  for (const i of order) {
+    const y = yOf(i);
+    const tipX = sx(commits[chains[i].tip].gen);
+    if (y < TIMELINE_H + 4 || y > H + 10 || tipX > W + 280 || sx(chains[i].start) < 0) continue;
+    if (isDone(i) || tipX < 8 || !nameInFront(i, tipX, y)) nameAbove(i, tipX, y);
   }
 
-  // --- Uncommitted changes and HEAD -----------------------------------------------
-  const placer = new Placer([...s.reserved, { x: 0, y: 0, w: W, h: TIMELINE_H }]);
-  const font = theme.font;
-  if (data.head >= 0 && !s.hidden.has(data.commits[data.head].chain)) {
-    const hc = data.commits[data.head];
-    const col = colors[hc.chain];
-    const hx = sx(X(hc.gen));
-    const hy = sy(Y(laneOf[data.head]));
-    if (hx > -40 && hx < W + 40 && hy > TIMELINE_H - 20 && hy < H + 20) {
-      // The glow itself is an element behind the canvas, so it can pulse without drawing the map again.
-      result.head = { x: hx, y: hy, r: r + 7, color: col };
-      if (s.uncommitted > 0) {
-        const wx = hx - Math.max(26, COL_W * kx);
+  // --- Rings: new since the last visit, selected, compared -------------------------------------
+  const ring = (i: number, extra: number, ink: string, dashed = false) => {
+    const { chain, gen } = commits[i];
+    const x = sx(gen);
+    const y = yOf(chain);
+    if (s.hidden.has(chain) || x < -20 || x > W + 20 || y < TIMELINE_H - 10) return;
+    ctx.globalAlpha = 1;
+    ctx.lineWidth = 1.7;
+    ctx.strokeStyle = ink;
+    if (dashed) ctx.setLineDash([3, 2.5]);
+    dot(x, y, (tipR.get(i) ?? (showDots ? Math.max(3.5, sizeOf(i)) : 2)) + extra);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  };
+  if (s.fresh) {
+    for (let g = gLo; g <= gHi; g++) {
+      for (const i of model.byGen[g]) {
+        const { chain } = commits[i];
+        if (!s.fresh[i] || i === s.selected || s.hidden.has(chain)) continue;
+        if (showDots) ring(i, chains[chain].isMain && !tipR.has(i) ? 1.5 : 3, theme.accent);
+        else {
+          // Too close together for rings.
+          ctx.globalAlpha = 1;
+          dot(sx(g), yOf(chain), 2);
+          ctx.fillStyle = theme.accent;
+          ctx.fill();
+        }
+      }
+    }
+  }
+
+  // --- HEAD and uncommitted changes ----------------------------------------------------------------
+  const head = data.head >= 0 ? commits[data.head] : null;
+  if (head && !s.hidden.has(head.chain)) {
+    const x = sx(head.gen);
+    const y = yOf(head.chain);
+    if (x > -40 && x < W + 40 && y > TIMELINE_H - 20 && y < H + 20) {
+      const c = model.colors[head.chain];
+      let size = tipR.get(data.head);
+      if (size === undefined) {
+        size = Math.max(5, r + 2);
         ctx.globalAlpha = 1;
-        ctx.setLineDash([3, 3]);
+        dot(x, y, size);
+        ctx.fillStyle = c;
+        ctx.fill();
         ctx.lineWidth = 2;
-        ctx.strokeStyle = col;
-        ctx.beginPath();
-        ctx.moveTo(hx - r - 2, hy);
-        ctx.lineTo(wx + r + 2, hy);
+        ctx.strokeStyle = theme.bg;
         ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(wx, hy, r + 1.5, 0, Math.PI * 2);
+      }
+      // The glow is an element behind the canvas, so it can pulse without drawing the map again.
+      result.head = { x, y, r: size + 6, color: c };
+      if (s.uncommitted > 0) {
+        ctx.font = `600 11px ${font}`;
+        const text = `${s.uncommitted.toLocaleString('en')} uncommitted`;
+        const box = { x: x - 7, y: y + size + 4, w: ctx.measureText(text).width + 14, h: 18 };
+        ctx.globalAlpha = 1;
+        roundRect(ctx, box.x, box.y, box.w, box.h, 5);
         ctx.fillStyle = theme.bg;
         ctx.fill();
-        ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.font = `500 11px ${font}`;
-        const text = `${s.uncommitted} uncommitted`;
-        const w = ctx.measureText(text).width + 16;
-        const box = { x: wx - w / 2, y: hy - r - 8 - 18, w, h: 18 };
-        roundRect(ctx, box.x, box.y, w, 18, 6);
-        ctx.fillStyle = theme.bg;
-        ctx.fill();
-        ctx.setLineDash([3, 2]);
-        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 2.5]);
+        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = c;
         ctx.stroke();
         ctx.setLineDash([]);
         ctx.fillStyle = theme.fg;
-        ctx.textBaseline = 'middle';
-        ctx.fillText(text, box.x + 8, box.y + 9.5);
-        placer.add(box);
-        result.work = { x: Math.min(box.x, wx - r - 4), y: box.y, w: Math.max(w, 2 * r + 8), h: hy + r + 4 - box.y };
+        ctx.fillText(text, box.x + 7, box.y + 9.5);
+        result.work = box;
       }
-      ctx.globalAlpha = 1;
-      ctx.beginPath();
-      ctx.arc(hx, hy, r + 2.5, 0, Math.PI * 2);
-      ctx.fillStyle = col;
-      ctx.fill();
-      ctx.lineWidth = 2.5;
-      ctx.strokeStyle = theme.bg;
-      ctx.stroke();
     }
   }
+  if (s.selected >= 0) ring(s.selected, 3.5, theme.fg);
+  if (s.compare >= 0) ring(s.compare, 3.5, theme.accent, true);
 
-  // --- Branch labels -------------------------------------------------------------------
-  const priority = (i: number) => {
-    const ch = chains[i];
-    if (ch.isHead) return 1e12;
-    if (i === s.focus) return 9e11;
-    if (ch.isMain) return 8e11;
-    const recency = data.commits[ch.tip].time;
-    if (ch.nameSource === 'ref' && !ch.merged) return (ch.kind === 'branch' ? 6e11 : ch.kind === 'remote' ? 5e11 : 4e11) + recency;
-    if (ch.nameSource !== 'none') return 2e11 + recency;
-    return recency;
-  };
-  const visible: number[] = [];
-  chains.forEach((ch, i) => {
-    if (s.hidden.has(i) || !laneVisible(ch.lane)) return;
-    // Only label a chain if part of its lane is really on screen.
-    if (sx(X(ch.end)) > W || sx(X(ch.start)) < 0) return;
-    if (ch.nameSource === 'none' && kx < 0.8 && i !== s.focus) return;
-    visible.push(i);
-  });
-  visible.sort((a, b) => priority(b) - priority(a));
-
-  for (const i of visible) {
-    const ch = chains[i];
-    const y = sy(Y(ch.lane));
-    if (y < TIMELINE_H + LABEL_H / 2 + 2 || y > H - 8) continue;
-    const isHead = ch.isHead;
-    const text = ch.name;
-    // An open pull request shows as a "#123" pill at the end of the label.
-    const pr = s.pulls.get(i);
-    const prText = pr ? `#${pr}` : '';
-    ctx.font = `600 10px ${font}`;
-    const prW = pr ? ctx.measureText(prText).width + 10 : 0;
-    const prSpace = pr ? prW + 4 : 0;
-    ctx.font = `500 11.5px ${font}`;
-    const w = Math.min(ctx.measureText(text).width + (isHead ? 56 : 26), 280) + prSpace;
-    const tipX = sx(X(data.commits[ch.tip].gen));
-    let pinned = false;
-    let candidates: [number, number][];
-    if (tipX < 8) {
-      pinned = true;
-      candidates = [[8, y - LABEL_H / 2]];
-    } else {
-      candidates = (
-        [
-          [tipX - r - 10 - w, y - LABEL_H / 2],
-          [tipX - w / 2, y - LABEL_H - r - 6],
-          [tipX - w / 2, y + r + 6],
-          [tipX + r + 10, y - LABEL_H / 2],
-        ] as [number, number][]
-      ).filter(([x]) => x >= 6 && x + w <= W - 6);
-      if (!candidates.length) candidates = [[Math.max(6, Math.min(W - w - 6, tipX - r - 10 - w)), y - LABEL_H / 2]];
-    }
-    let spot = candidates.find(([x, ly]) => placer.free({ x, y: ly, w, h: LABEL_H }));
-    if (!spot && isHead) spot = candidates[0];
-    if (!spot) continue;
-    const [x, ly] = spot;
-    const box = { x, y: ly, w, h: LABEL_H };
-    placer.add(box);
-    result.labels.push({ box, chain: i });
-    result.shown++;
-
-    const col = colors[i];
-    // The line of a merged branch is faded, but its name must stay readable, so only the plate steps back.
-    const quiet = dim < 0 && alpha(i) < 1;
-    ctx.globalAlpha = quiet ? 1 : alpha(i) * (pinned ? 0.85 : 1);
-    roundRect(ctx, x, ly, w, LABEL_H, 6);
-    ctx.fillStyle = isHead ? col : theme.bg;
-    ctx.fill();
-    if (!isHead) {
-      ctx.fillStyle = quiet ? quietPlate(col, theme) : withAlpha(col, i === s.focus ? 0.28 : 0.16);
-      ctx.fill();
-      if (i === s.focus || i === s.hoverChain) {
-        ctx.lineWidth = 1;
-        ctx.strokeStyle = col;
-        ctx.stroke();
-      }
-    }
-    ctx.textBaseline = 'middle';
-    const mid = ly + LABEL_H / 2 + 0.5;
-    if (isHead) {
-      ctx.fillStyle = inkOn(col);
-      ctx.fillText(truncate(ctx, text, w - 56 - prSpace), x + 10, mid);
-      ctx.font = `600 9.5px ${font}`;
-      ctx.fillText('HEAD', x + w - 38, mid);
-      if (pr) drawPill(x + w - 42 - prW, true);
-    } else {
-      ctx.fillStyle = quiet ? withAlpha(col, 0.6) : col;
-      if (pinned) {
-        ctx.fillText('‹', x + 6, mid);
-      } else {
-        ctx.beginPath();
-        ctx.arc(x + 10, ly + LABEL_H / 2, 3, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.fillStyle = quiet ? quietInk(theme) : theme.fg;
-      ctx.fillText(truncate(ctx, text, w - 26 - prSpace), x + 18, mid);
-      if (pr) drawPill(x + w - 5 - prW, false);
-    }
-
-    function drawPill(px: number, onHead: boolean) {
-      roundRect(ctx, px, ly + 3.5, prW, LABEL_H - 7, (LABEL_H - 7) / 2);
-      ctx.fillStyle = onHead ? withAlpha(inkOn(colors[i]), 0.2) : withAlpha(theme.dark ? '#3fb950' : '#1a7f37', 0.18);
-      ctx.fill();
-      ctx.font = `600 10px ${font}`;
-      ctx.fillStyle = onHead ? inkOn(colors[i]) : theme.dark ? '#56d364' : '#1a7f37';
-      ctx.fillText(prText, px + 5, mid);
-      ctx.font = `500 11.5px ${font}`;
-    }
-  }
-
-  // --- Tags and other refs on commits, once zoomed in a bit ---------------------------
-  if (kx >= 0.9) {
-    ctx.font = `11px ${font}`;
-    ctx.textBaseline = 'middle';
+  // --- Other branches on a commit, and messages, once there is room ------------------------------------
+  if (cam.kx >= 0.9) {
+    const used: Rect[] = result.labels.map((l) => l.box);
+    if (result.work) used.push(result.work);
+    const free = (b: Rect) => !used.some((u) => b.x < u.x + u.w && b.x + b.w > u.x && b.y < u.y + u.h && b.y + b.h > u.y);
     for (let g = gLo; g <= gHi; g++) {
-      for (const i of byGen[g]) {
-        const refs = model.refsAt.get(i);
-        if (!refs) continue;
-        const c = data.commits[i];
-        if (s.hidden.has(c.chain)) continue;
-        const ch = chains[c.chain];
-        const y = sy(Y(laneOf[i]));
-        if (y < TIMELINE_H || y > H) continue;
-        let ly = y + r + 6;
-        for (const ref of refs) {
-          if (ref.name === ch.name && i === ch.tip) continue;
-          const text = (ref.kind === 'tag' ? '◆ ' : '') + ref.name;
-          const w = Math.min(ctx.measureText(text).width + 14, 180);
-          const box = { x: sx(X(g)) - w / 2, y: ly, w, h: 16 };
-          if (!placer.free(box)) continue;
-          placer.add(box);
-          ctx.globalAlpha = alpha(c.chain);
-          roundRect(ctx, box.x, box.y, w, 16, 5);
-          ctx.fillStyle = theme.bg;
-          ctx.fill();
-          ctx.lineWidth = 1;
-          ctx.strokeStyle = theme.border;
-          ctx.stroke();
-          ctx.fillStyle = theme.muted;
-          ctx.fillText(truncate(ctx, text, w - 14), box.x + 7, box.y + 8.5);
-          ly += 19;
+      for (const i of model.byGen[g]) {
+        const { chain, subject } = commits[i];
+        const y = yOf(chain);
+        if (s.hidden.has(chain) || y < TIMELINE_H || y > H || commitAlpha(i) < 0.5) continue;
+        const x = sx(g);
+        const below = y + (model.y[chain] < 0 ? donePx : rowPx) - 10;
+        let ty = y + (tipR.get(i) ?? 5) + 5;
+        if (result.work && i === data.head) ty = result.work.y + result.work.h + 3;
+        const own = chains[chain].name;
+        const refs = (model.refsAt.get(i) ?? []).filter((f) => f.kind !== 'tag' && f.name !== own && f.name.replace(/^[^/]+\//, '') !== own);
+        if (refs.length && ty + 15 < below) {
+          ctx.font = `11px ${font}`;
+          const text = truncate(ctx, refs[0].name + (refs.length > 1 ? ` +${refs.length - 1}` : ''), Math.max(110, Math.min(180, col * 2)));
+          const box = { x: x - 5, y: ty, w: ctx.measureText(text).width + 10, h: 15 };
+          if (free(box)) {
+            used.push(box);
+            ctx.globalAlpha = alpha(chain);
+            roundRect(ctx, box.x, box.y, box.w, box.h, 4);
+            ctx.fillStyle = theme.surface;
+            ctx.fill();
+            ctx.lineWidth = 1;
+            ctx.strokeStyle = theme.border;
+            ctx.stroke();
+            ctx.fillStyle = theme.muted;
+            ctx.fillText(text, x, ty + 8);
+            ty += 19;
+          }
         }
+        const lines = Math.min(3, Math.floor((below - ty) / 13));
+        if (cam.kx < MESSAGES_AT || lines < 1) continue;
+        ctx.font = `11px ${font}`;
+        ctx.globalAlpha = alpha(chain);
+        const ink = i === s.hover || i === s.selected ? theme.fg : theme.muted;
+        wrap(ctx, subject, col - 14, lines).forEach((line, k) => halo(line, x - 4, ty + 7 + k * 13, ink));
       }
     }
   }
 
-  // --- Commit messages, only where there is room -----------------------------------------
-  if (result.level === 'messages') {
-    ctx.font = `11px ${font}`;
-    ctx.fillStyle = theme.muted;
-    ctx.textBaseline = 'middle';
-    const maxW = Math.min(240, COL_W * kx * 5);
-    for (let g = gHi; g >= gLo; g--) {
-      for (const i of byGen[g]) {
-        const c = data.commits[i];
-        if (s.hidden.has(c.chain) || commitAlpha(i, c.chain) < 0.5) continue;
-        const x = sx(X(g));
-        const y = sy(Y(laneOf[i]));
-        if (y < TIMELINE_H + 10 || y > H || x < 0 || x > W) continue;
-        const text = truncate(ctx, c.subject, maxW);
-        const tw = ctx.measureText(text).width;
-        const box = { x: x - tw / 2, y: y + r + 5, w: tw, h: 13 };
-        if (box.x < 4 || box.x + tw > W - 4 || !placer.free(box, 2)) continue;
-        placer.add(box);
-        ctx.globalAlpha = 1;
-        ctx.fillText(text, box.x, box.y + 7);
-      }
-    }
-  }
-
-  // --- Timeline band on top ---------------------------------------------------------------
-  ctx.globalAlpha = 1;
-  ctx.fillStyle = theme.bg;
-  ctx.fillRect(0, 0, W, TIMELINE_H);
-  ctx.fillStyle = s.axisActive ? withAlpha(theme.dark ? '#8b7cf6' : '#5b47d6', 0.1) : theme.surface;
-  ctx.fillRect(0, 0, W, TIMELINE_H);
-  ctx.strokeStyle = s.axisActive ? theme.accent : theme.border;
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(0, TIMELINE_H - 0.5);
-  ctx.lineTo(W, TIMELINE_H - 0.5);
-  ctx.stroke();
-  ctx.font = `11px ${font}`;
-  ctx.textBaseline = 'middle';
-  let lastText = -1e9;
-  for (const t of ticks) {
-    if (t.x > W) break;
-    if (t !== ticks[0]) {
-      ctx.strokeStyle = theme.border;
-      ctx.beginPath();
-      ctx.moveTo(Math.round(t.x) + 0.5, TIMELINE_H - 8);
-      ctx.lineTo(Math.round(t.x) + 0.5, TIMELINE_H);
-      ctx.stroke();
-    }
-    const tx = Math.max(6, t.x + 6);
-    if (tx - lastText < 78) continue;
-    const label = labelOf(data.genTime[t.g], unit);
-    ctx.fillStyle = t.g === data.maxGen ? theme.fg : theme.muted;
-    ctx.fillText(label, tx, TIMELINE_H / 2);
-    lastText = tx + ctx.measureText(label).width;
-  }
-  if (s.axisActive) {
-    const hint = '↔ Drag to stretch time · double-click to fit';
-    const w = ctx.measureText(hint).width + 16;
-    roundRect(ctx, W - w - 8, 5, w, 20, 6);
+  // --- Tags: flags under the dates ------------------------------------------------------------------------
+  if (model.tagged.length) {
+    ctx.globalAlpha = 0.88;
     ctx.fillStyle = theme.bg;
-    ctx.fill();
-    ctx.strokeStyle = theme.accent;
+    ctx.fillRect(0, TIMELINE_H, W, TAGS_H + 2);
+  }
+  const onScreen = model.tagged.filter(({ commit }) => {
+    const x = sx(commits[commit].gen);
+    return x > 4 && x < W - 60 && !s.hidden.has(commits[commit].chain);
+  });
+  const rank = (t: Model['tagged'][number]) => (t.commit === s.hoverTag ? 0 : t.names.some(isRelease) ? 1 : 2);
+  const taken: [number, number][] = [];
+  ctx.font = `600 10.5px ${font}`;
+  for (const t of onScreen.sort((a, b) => rank(a) - rank(b))) {
+    const c = commits[t.commit];
+    const x = Math.round(sx(c.gen)) + 0.5;
+    const y = TIMELINE_H + 5;
+    const name = t.names.find(isRelease) ?? t.names[0];
+    const text = truncate(ctx, name + (t.names.length > 1 ? ` +${t.names.length - 1}` : ''), 150);
+    const w = ctx.measureText(text).width + 12;
+    if (taken.some(([a, b]) => x - 4 < b && x + w + 4 > a)) continue;
+    taken.push([x, x + w]);
+    const on = t.commit === s.hoverTag || t.commit === s.selected;
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = on ? theme.fg : theme.border;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x, TIMELINE_H);
+    ctx.lineTo(x, on ? Math.max(y + 16, yOf(c.chain) - sizeOf(t.commit) - 3) : y + 20);
     ctx.stroke();
-    ctx.fillStyle = theme.accent;
-    ctx.fillText(hint, W - w, 15.5);
+    roundRect(ctx, x, y, w, 16, [0, 4, 4, 0]);
+    ctx.fillStyle = on ? theme.fg : blend(theme.fg, theme.bg, 0.14);
+    ctx.fill();
+    ctx.fillStyle = on ? theme.bg : theme.fg;
+    ctx.fillText(text, x + 6, y + 8.5);
+    result.tags.push({ box: { x, y, w, h: 16 }, commit: t.commit });
   }
 
-  ctx.globalAlpha = 1;
+  drawTimeline(ctx, timeline, s.axisActive);
   return result;
 }
 
+/** Height of what lies on top of the map: the dates, and the tags when there are any. */
+export const headerHeight = (m: Model) => TIMELINE_H + (m.tagged.length ? TAGS_H : 0);
+
 /** Finds the commit nearest to a screen point, or -1. */
 export function pickCommit(m: Model, cam: Camera, hidden: Set<number>, px: number, py: number, radius = 12): number {
-  const kx = cam.kx;
-  if (kx < DOTS_AT || m.data.commits.length === 0) return -1;
-  const center = Math.round(m.data.maxGen - (px - cam.tx) / (COL_W * kx));
-  const span = Math.ceil(radius / (COL_W * kx)) + 1;
+  const { commits, maxGen } = m.data;
+  const col = COL_W * cam.kx;
+  if (cam.kx < DOTS_AT || !commits.length) return -1;
+  const center = Math.round(maxGen - (px - cam.tx) / col);
+  const span = Math.ceil(radius / col) + 1;
   let best = -1;
   let bestD = radius * radius;
-  for (let g = Math.max(0, center - span); g <= Math.min(m.data.maxGen, center + span); g++) {
+  for (let g = Math.max(0, center - span); g <= Math.min(maxGen, center + span); g++) {
     for (const i of m.byGen[g]) {
-      if (hidden.has(m.data.commits[i].chain)) continue;
-      const dx = m.X(g) * kx + cam.tx - px;
-      const dy = m.Y(m.laneOf[i]) * cam.ky + cam.ty - py;
+      const { chain } = commits[i];
+      if (hidden.has(chain)) continue;
+      const dx = (maxGen - g) * col + cam.tx - px;
+      const dy = m.y[chain] * cam.ky + cam.ty - py;
       const d = dx * dx + dy * dy;
       if (d < bestD) {
         bestD = d;
@@ -684,5 +635,22 @@ export function pickCommit(m: Model, cam: Camera, hidden: Set<number>, px: numbe
       }
     }
   }
+  return best;
+}
+
+/** Finds the branch whose line runs under a screen point, or -1. */
+export function pickBranch(m: Model, cam: Camera, hidden: Set<number>, px: number, py: number): number {
+  const { chains, commits, maxGen } = m.data;
+  const gen = maxGen - (px - cam.tx) / (COL_W * cam.kx);
+  let best = -1;
+  let bestD = 7;
+  chains.forEach((ch, i) => {
+    if (hidden.has(i) || gen < ch.start || gen > commits[ch.tip].gen + 0.5) return;
+    const d = Math.abs(m.y[i] * cam.ky + cam.ty - py);
+    if (d < bestD) {
+      bestD = d;
+      best = i;
+    }
+  });
   return best;
 }

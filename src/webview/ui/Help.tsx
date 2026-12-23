@@ -3,10 +3,11 @@ import { Icon } from './icons';
 
 const KEYS: [string, string][] = [
   ['Drag', 'Move around'],
+  ['Click a branch', 'Show only that branch; click it again to stop'],
   ['Scroll', 'Zoom in and out'],
   ['Drag or scroll on the dates', 'Stretch or squeeze time only'],
   ['Double-click the dates', 'Fit all of history to the width'],
-  ['Shift + scroll', 'Move left and right'],
+  ['Shift + scroll', 'Move left and right, like two fingers on a touchpad'],
   ['Ctrl + click a commit', 'Compare it with the selected commit'],
   ['Right-click', 'Actions: copy, compare, branch, tag, check out, merge'],
   ['/  or  Ctrl+F', 'Search branches and commits'],
@@ -14,7 +15,7 @@ const KEYS: [string, string][] = [
   ['0', 'Show everything'],
   ['+  /  −', 'Zoom'],
   ['[  /  ]', 'Squeeze / stretch time'],
-  ['Arrow keys', 'Move'],
+  ['←  →  ↑  ↓', 'From the selected commit to the next; with nothing selected, move around'],
   ['V', 'Next view: list, map, galaxy'],
   ['↑ / ↓ (list)', 'Previous / next commit'],
   ['Page Up / Page Down, Home / End (list)', 'Jump a screen, or to the newest / oldest commit'],
@@ -54,16 +55,22 @@ const MAP_GUIDE = (
       <strong>Newest is on the left.</strong> Time runs right, into the past. The dates on top tell you where you are.
     </li>
     <li>
-      <strong>Each row is a branch.</strong> Rows are reused once a branch is done, so the map stays short.
+      <strong>Main runs through the middle.</strong> Open work hangs below it in colour. The grey arches above it are branches that were merged.
     </li>
     <li>
-      <strong>Faded lines are merged branches.</strong> Open work stays bright.
+      <strong>The face at the end of a branch</strong> is whoever made its last commit. <strong>4 ahead, 31 behind</strong> means it has 4 commits that main doesn’t, and misses 31 that main has.
+    </li>
+    <li>
+      <strong>Active, Quiet and Merged</strong> at the bottom show or hide those branches. Quiet ones had no commits for a month.
+    </li>
+    <li>
+      <strong>An open circle is a merge.</strong> The flags under the dates are tags.
     </li>
     <li>
       <strong>A line that fades out</strong> was too long to draw across the map. Hover it to see where it goes, click it to jump there.
     </li>
     <li>
-      <strong>The big glowing dot is HEAD</strong>, where you are. A dashed dot next to it means you have uncommitted changes.
+      <strong>The glow is HEAD</strong>, where you are. Changes you haven’t committed are listed right under it.
     </li>
   </ul>
 );

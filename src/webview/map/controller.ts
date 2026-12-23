@@ -3,18 +3,31 @@
  * a few methods and hears back through callbacks, so map drawing never goes
  * through React's render cycle.
  */
-import type { PullCommit } from '../../core/types';
-import { Camera, MIN_KY, type View } from './camera';
-import { MINI_H, MINI_W, Minimap } from './minimap';
-import { COL_W, LANE_H, recolor, type Model } from './model';
-import { TIMELINE_H, drawFrame, pickCommit, type FrameResult, type LabelHit, type Rect, type Stub } from './render';
+import type { AvatarRequest, PullCommit } from '../../core/types';
+import { Camera, type View } from './camera';
+import { Minimap } from './minimap';
+import { COL_W, ROW_OPEN, arrange, recolor, type Model } from './model';
+import { Photos } from './photos';
+import { MESSAGES_AT, drawFrame, headerHeight, pickBranch, pickCommit, type FrameResult, type Rect, type Stub } from './render';
 import { readTheme, type Theme } from './theme';
+import { TIMELINE_H } from './timeline';
 
 /** Radius of the glow element in the stylesheet, in pixels. */
 const GLOW_R = 12;
+/** The legend lies over the bottom of the map. */
+const FOOT_H = 52;
+/** Room for the names in front of the newest commits. */
+const NAMES_W = 270;
+/** How close a short history gets when all of it is shown. */
+const MAX_FIT = 5;
+/** How long branches take to move to another row. */
+const MOVE_MS = 280;
+
+const inside = (r: Rect, x: number, y: number) => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
 
 export type Hover =
   | { kind: 'commit'; index: number; x: number; y: number }
+  | { kind: 'branch'; index: number; x: number; y: number }
   | { kind: 'stub'; stub: Stub; x: number; y: number }
   | { kind: 'moon'; commit: PullCommit; x: number; y: number }
   | { kind: 'work'; x: number; y: number };
@@ -29,8 +42,13 @@ export interface MapCallbacks {
   onContext(target: ContextTarget, x: number, y: number): void;
   onFocus(chain: number): void;
   onHover(h: Hover | null): void;
-  onStatus(text: string): void;
   onOpenChanges(): void;
+}
+
+export interface FlatMapCallbacks extends MapCallbacks {
+  /** Photos of people on screen that weren't asked for yet. */
+  onNeedPhotos(people: AvatarRequest[]): void;
+  personKey(name: string, email: string): string;
 }
 
 export interface MapState {
@@ -72,14 +90,18 @@ export class MapController {
   private hoverChain = -1;
   private hover = -1;
   private hoverStub: Stub | null = null;
+  private hoverTag = -1;
   private axisHover = false;
-  private labels: LabelHit[] = [];
-  private stubs: Stub[] = [];
-  private work: Rect | null = null;
+  private hits: Omit<FrameResult, 'head'> = { labels: [], stubs: [], tags: [], work: null };
+  private readonly photos: Photos;
+  /** The zoom the rows were arranged for, as a power of two. */
+  private zoomStep = 0;
+  /** Branches on their way to another row. */
+  private move: { from: Float64Array; to: Float64Array; t0: number; anchor: number } | null = null;
+  private pointer: { x: number; y: number } | null = null;
   private stale = true;
   private paused = false;
   private raf = 0;
-  private lastStatus = '';
   private drag: { x: number; y: number; moved: number; axis: boolean } | null = null;
   private disposers: (() => void)[] = [];
   private hoverSent = false;
@@ -96,8 +118,12 @@ export class MapController {
     mini: HTMLCanvasElement,
     /** The glow behind HEAD. CSS makes it pulse. */
     private glow: HTMLElement,
-    private cb: MapCallbacks,
+    private cb: FlatMapCallbacks,
   ) {
+    this.photos = new Photos(
+      () => (this.dirty = true),
+      (people) => cb.onNeedPhotos(people),
+    );
     this.ctx = canvas.getContext('2d')!;
     this.minimap = new Minimap(mini, this.dpr);
     this.bindInput(mini);
@@ -136,20 +162,36 @@ export class MapController {
 
   // --- Data and state ------------------------------------------------------------
 
-  setModel(m: Model, keepView: boolean): void {
+  /** `state` belongs to the new graph: what is hidden decides where everything goes. */
+  setModel(m: Model, keepView: boolean, state: MapState): void {
     const first = !this.model;
     this.model = m;
+    this.state = state;
     recolor(m, this.theme.dark);
-    this.rebuildMinimap();
+    this.move = null;
     if (first || !keepView) this.cam.set(this.startView());
+    else this.settle(this.cam.kx, false);
+    this.dirty = true;
+  }
+
+  /** Photo URL per person, or null for people without one. */
+  setPhotos(urls: Map<string, string | null>): void {
+    this.photos.urls = urls;
+    this.dirty = true;
+  }
+
+  /** The setting for photos changed. */
+  askPhotosAgain(): void {
+    this.photos.reset();
     this.dirty = true;
   }
 
   setState(s: Partial<MapState>): void {
-    const rebuild = s.focus !== undefined && s.focus !== this.state.focus || s.hidden !== undefined && s.hidden !== this.state.hidden;
+    const before = this.state;
     const hash = this.selectedHash;
-    this.state = { ...this.state, ...s };
-    if (rebuild) this.rebuildMinimap();
+    this.state = { ...before, ...s };
+    if (this.state.hidden !== before.hidden || this.state.pulls !== before.pulls) this.settle(this.cam.kx, !this.paused);
+    else if (this.state.focus !== before.focus) this.rebuildMinimap();
     if (this.selectedHash !== hash) this.keepSelected();
     this.dirty = true;
   }
@@ -164,14 +206,72 @@ export class MapController {
     const c = m?.data.commits[this.state.selected];
     if (!m || !c || this.paused || this.cam.flying) return;
     const x = m.X(c.gen) * this.cam.kx + this.cam.tx;
-    const y = m.Y(m.laneOf[this.state.selected]) * this.cam.ky + this.cam.ty;
+    const y = this.yOf(c.chain) * this.cam.ky + this.cam.ty;
     const dx = Math.min(0, this.W - 40 - x);
     const dy = Math.min(0, this.H - 60 - y);
     if (dx || dy) this.fly({ ...this.cam.snapshot(), tx: this.cam.tx + dx, ty: this.cam.ty + dy });
   }
 
   private rebuildMinimap(): void {
-    if (this.model) this.minimap.rebuild(this.model, this.state.focus, this.state.hidden);
+    if (this.model) this.minimap.rebuild(this.model, this.move?.to ?? this.model.y, this.state.focus, this.state.hidden, this.theme);
+  }
+
+  // --- Rows ------------------------------------------------------------------------
+
+  /** World y a branch has, or will have once it stops moving. */
+  private yOf(chain: number): number {
+    return (this.move?.to ?? this.model!.y)[chain];
+  }
+
+  /** Arranges the rows for a zoom. Branches glide to their new row. */
+  private settle(kx: number, glide: boolean): void {
+    const m = this.model;
+    if (!m) return;
+    this.zoomStep = Math.round(Math.log2(kx) * 2) / 2;
+    const to = arrange(m, 2 ** this.zoomStep, this.state.hidden, this.state.pulls);
+    if (glide && !this.reducedMotion) this.move = { from: m.y.slice(), to, t0: performance.now(), anchor: this.anchor() };
+    else {
+      const a = this.anchor();
+      if (glide && a >= 0) this.cam.ty -= (to[a] - m.y[a]) * this.cam.ky;
+      m.y = to;
+      this.move = null;
+    }
+    this.rebuildMinimap();
+    this.dirty = true;
+  }
+
+  /** The branch that must stay where it is on screen while the others move: the one you are looking at. */
+  private anchor(): number {
+    const m = this.model!;
+    const { focus, selected, hidden } = this.state;
+    const on = (i: number) => {
+      const y = m.y[i] * this.cam.ky + this.cam.ty;
+      return !hidden.has(i) && y > TIMELINE_H && y < this.H;
+    };
+    const chosen = selected >= 0 ? m.data.commits[selected].chain : focus;
+    if (chosen >= 0 && on(chosen)) return chosen;
+    if (this.pointer) {
+      const near = pickBranch(m, this.cam, hidden, this.pointer.x, this.pointer.y);
+      if (near >= 0) return near;
+    }
+    const main = m.data.chains.findIndex((c) => c.isMain);
+    return main >= 0 && on(main) ? main : -1;
+  }
+
+  /** Moves branches a step further. Returns true while they are still on their way. */
+  private glide(now: number): boolean {
+    const g = this.move;
+    const m = this.model;
+    if (!g || !m) return false;
+    const p = Math.max(0, Math.min(1, (now - g.t0) / MOVE_MS));
+    const e = 1 - Math.pow(1 - p, 3);
+    const y = g.from.map((v, i) => v + (g.to[i] - v) * e);
+    if (g.anchor >= 0 && !this.cam.flying) this.cam.ty -= (y[g.anchor] - m.y[g.anchor]) * this.cam.ky;
+    m.y = y;
+    if (p < 1) return true;
+    m.y = g.to;
+    this.move = null;
+    return false;
   }
 
   private refreshTheme(): void {
@@ -201,14 +301,34 @@ export class MapController {
 
   // --- Views -----------------------------------------------------------------------
 
-  /** Opens at the newest commit, which is on the left. */
+  /** Screen y between the dates and the legend. */
+  private get middle(): number {
+    const top = this.model ? headerHeight(this.model) : TIMELINE_H;
+    return top + (this.H - top - FOOT_H) / 2;
+  }
+
+  /** Room on the left for the names of the newest branches. */
+  private get lead(): number {
+    return Math.min(NAMES_W, this.W * 0.42);
+  }
+
+  /** Opens at the newest commits, with main as high as what is above it needs. */
   private startView(): View {
     const m = this.model!;
     const d = m.data;
-    const anchor = d.head >= 0 ? d.head : d.commits.length - 1;
-    if (anchor < 0) return this.cam.snapshot();
-    const lane = m.laneOf[anchor];
-    return this.cam.viewAt(m.X(d.commits[anchor].gen), m.Y(lane), 1, 1, 90, TIMELINE_H + (this.H - TIMELINE_H) / 2);
+    if (!d.commits.length) return this.cam.snapshot();
+    const kx = Math.max(1, Math.min(MAX_FIT, (this.W - this.lead - 60) / Math.max(COL_W, m.X(0))));
+    this.settle(kx, false);
+    const top = headerHeight(m) + 34;
+    const height = this.H - FOOT_H - top;
+    // Everything fits: put it in the middle. Otherwise the open work gets most of the room.
+    const ky = kx >= MESSAGES_AT ? Math.max(1, Math.min(1.6, height / (m.bottom - m.top + ROW_OPEN))) : 1;
+    const spare = height - (m.bottom - m.top) * ky - ROW_OPEN / 2;
+    const y = spare >= 0 ? top + spare / 2 - m.top * ky : top + Math.min(-m.top * ky, height * 0.36);
+    // Where you are must be in view, also when that isn't the newest commit.
+    const head = d.head >= 0 ? m.X(d.commits[d.head].gen) * kx : 0;
+    const x = head + this.lead > this.W - 120 ? this.W * 0.45 - head : this.lead;
+    return this.cam.viewAt(0, 0, kx, ky, x, y);
   }
 
   private fly(v: View): void {
@@ -219,26 +339,26 @@ export class MapController {
   fitAll(): void {
     const m = this.model;
     if (!m) return;
-    const width = Math.max(COL_W, m.X(0));
-    const kx = (this.W - 120) / width;
-    const height = m.Y(m.data.maxLane) - m.Y(m.data.minLane) + LANE_H;
-    const kyFit = (this.H - TIMELINE_H - 70) / Math.max(LANE_H, height);
-    const k = Math.min(1.6, Math.max(MIN_KY, kyFit));
-    this.fly(
-      this.cam.viewAt(width / 2, (m.Y(m.data.minLane) + m.Y(m.data.maxLane)) / 2, k, kx / k, this.W / 2, TIMELINE_H + (this.H - TIMELINE_H) / 2),
-    );
+    const kx = Math.min(MAX_FIT, (this.W - this.lead - 60) / Math.max(COL_W, m.X(0)));
+    this.settle(kx, true);
+    const top = headerHeight(m) + 20;
+    const height = this.H - FOOT_H - top;
+    const ky = Math.min(kx >= MESSAGES_AT ? 1.6 : 1.1, height / (m.bottom - m.top + ROW_OPEN));
+    const v = this.cam.viewAt(0, m.top, kx, ky, this.lead, top + 14);
+    const spare = height - (m.bottom - m.top) * v.ky - 28;
+    this.fly({ ...v, ty: v.ty + Math.max(0, spare / 2) });
   }
 
-  /** Fits time to the width, leaving the lane zoom alone. */
+  /** Fits time to the width, leaving the rows alone. */
   fitTime(): void {
     const m = this.model;
     if (!m) return;
-    const kx = (this.W - 120) / Math.max(COL_W, m.X(0));
-    this.fly({ ...this.cam.snapshot(), stretch: kx / this.cam.k, tx: 40 });
+    const kx = (this.W - this.lead - 60) / Math.max(COL_W, m.X(0));
+    this.fly({ ...this.cam.viewAt(0, 0, kx, this.cam.ky, this.lead, 0), ty: this.cam.ty });
   }
 
   zoom(f: number): void {
-    this.fly(this.cam.zoomedAt(this.W / 2, TIMELINE_H + (this.H - TIMELINE_H) / 2, f));
+    this.fly(this.cam.zoomedAt(this.W / 2, this.middle, f));
   }
 
   stretchTime(f: number): void {
@@ -249,25 +369,81 @@ export class MapController {
     this.cam.stop();
     this.cam.tx += dx;
     this.cam.ty += dy;
+    this.hold();
     this.dirty = true;
+  }
+
+  /** Always keeps some history in view, so you can't get lost. */
+  private hold(): void {
+    const m = this.model;
+    if (!m) return;
+    const { cam } = this;
+    const right = m.X(0) * cam.kx;
+    cam.tx = Math.max(140 - right, Math.min(this.W - 140, cam.tx));
+    cam.ty = Math.max(TIMELINE_H + 90 - m.bottom * cam.ky, Math.min(this.H - 110 - m.top * cam.ky, cam.ty));
   }
 
   flyToCommit(i: number): void {
     const m = this.model;
-    if (!m || i < 0) return;
-    const k = Math.max(this.cam.k, 1.3);
-    this.fly(this.cam.viewAt(m.X(m.data.commits[i].gen), m.Y(m.laneOf[i]), k, Math.max(this.cam.stretch, 1), this.W * 0.4, TIMELINE_H + (this.H - TIMELINE_H) / 2));
+    const c = m?.data.commits[i];
+    if (!m || !c) return;
+    const kx = Math.max(this.cam.kx, 1);
+    if (kx !== this.cam.kx) this.settle(kx, true);
+    this.fly(this.cam.viewAt(m.X(c.gen), this.yOf(c.chain), kx, Math.max(this.cam.ky, 1), Math.max(this.lead, this.W * 0.4), this.middle));
+  }
+
+  /** Moves only as far as it takes to have a commit in view. */
+  reveal(i: number): void {
+    const m = this.model;
+    const c = m?.data.commits[i];
+    if (!m || !c) return;
+    const x = m.X(c.gen) * this.cam.kx + this.cam.tx;
+    const y = this.yOf(c.chain) * this.cam.ky + this.cam.ty;
+    const top = headerHeight(m) + 40;
+    const dx = x < 80 ? this.W * 0.35 - x : x > this.W - 90 ? this.W * 0.65 - x : 0;
+    const dy = y < top ? top - y : y > this.H - 90 ? this.H - 90 - y : 0;
+    if (dx || dy) this.fly({ ...this.cam.snapshot(), tx: this.cam.tx + dx, ty: this.cam.ty + dy });
+  }
+
+  /** The commit an arrow key goes to: along the branch, or to the branch in the next row. */
+  neighbour(from: number, dir: 'newer' | 'older' | 'up' | 'down'): number {
+    const m = this.model;
+    const c = m?.data.commits[from];
+    if (!m || !c) return -1;
+    const { commits } = m.data;
+    if (dir === 'older') return c.parents[0] ?? -1;
+    if (dir === 'newer') {
+      const children = commits.map((_, i) => i).filter((i) => commits[i].parents[0] === from && !this.state.hidden.has(commits[i].chain));
+      return children.find((i) => commits[i].chain === c.chain) ?? children[0] ?? -1;
+    }
+    const sign = dir === 'up' ? -1 : 1;
+    let best = -1;
+    let bestD = Infinity;
+    commits.forEach((o, i) => {
+      if (this.state.hidden.has(o.chain)) return;
+      const rows = ((this.yOf(o.chain) - this.yOf(c.chain)) * sign) / ROW_OPEN;
+      if (rows <= 0.01) return;
+      const d = rows * 6 + Math.abs(o.gen - c.gen);
+      if (d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    });
+    return best;
   }
 
   flyToChain(i: number): void {
     const m = this.model;
     if (!m || i < 0) return;
     const ch = m.data.chains[i];
-    const x1 = m.X(ch.end);
+    const x1 = m.X(m.data.commits[ch.tip].gen);
     const x2 = m.X(ch.start);
-    const kx = Math.max(0.3, Math.min(2.2, (this.W - 300) / Math.max(COL_W, x2 - x1)));
-    const k = Math.max(this.cam.k, 0.8);
-    this.fly(this.cam.viewAt((x1 + x2) / 2, m.Y(ch.lane), k, kx / k, this.W / 2, TIMELINE_H + (this.H - TIMELINE_H) / 2));
+    const room = this.W - this.lead - 90;
+    const kx = Math.max(0.25, Math.min(1.6, room / Math.max(COL_W, x2 - x1)));
+    this.settle(kx, true);
+    // A branch too long for the screen shows its newest part.
+    const width = Math.min(room, (x2 - x1) * kx);
+    this.fly(this.cam.viewAt(x1, this.yOf(i), kx, Math.max(this.cam.ky, 0.9), this.lead + (room - width) / 2, this.middle));
   }
 
   // --- Input ------------------------------------------------------------------------
@@ -278,8 +454,17 @@ export class MapController {
   }
 
   private labelAt(x: number, y: number): number {
-    const hit = this.labels.find((l) => x >= l.box.x && x <= l.box.x + l.box.w && y >= l.box.y && y <= l.box.y + l.box.h);
-    return hit ? hit.chain : -1;
+    return this.hits.labels.find((l) => inside(l.box, x, y))?.chain ?? -1;
+  }
+
+  private tagAt(x: number, y: number): number {
+    return this.hits.tags.find((t) => inside(t.box, x, y))?.commit ?? -1;
+  }
+
+  /** A branch by its name or its line. */
+  private branchAt(x: number, y: number): number {
+    const label = this.labelAt(x, y);
+    return label >= 0 || !this.model ? label : pickBranch(this.model, this.cam, this.state.hidden, x, y);
   }
 
   private bindInput(mini: HTMLCanvasElement): void {
@@ -318,8 +503,10 @@ export class MapController {
 
     on(c, 'pointerleave', () => {
       if (this.drag) return;
+      this.pointer = null;
       this.hover = -1;
       this.hoverChain = -1;
+      this.hoverTag = -1;
       this.hoverStub = null;
       this.axisHover = false;
       this.emitHover(null);
@@ -332,9 +519,14 @@ export class MapController {
       this.drag = null;
       if (!d || d.moved > 4 || d.axis) return;
       const p = this.local(e);
-      const w = this.work;
-      if (w && p.x >= w.x && p.x <= w.x + w.w && p.y >= w.y && p.y <= w.y + w.h) {
+      if (this.hits.work && inside(this.hits.work, p.x, p.y)) {
         this.cb.onOpenChanges();
+        return;
+      }
+      const tag = this.tagAt(p.x, p.y);
+      if (tag >= 0) {
+        this.cb.onSelect(tag);
+        this.reveal(tag);
         return;
       }
       if (this.hoverStub) {
@@ -352,17 +544,25 @@ export class MapController {
       const m = this.model;
       const hit = m ? pickCommit(m, this.cam, this.state.hidden, p.x, p.y) : -1;
       if (hit >= 0 && (e.ctrlKey || e.metaKey || e.shiftKey)) this.cb.onCompare(hit);
-      else this.cb.onSelect(hit);
+      else if (hit >= 0) this.cb.onSelect(hit);
+      else {
+        // A click on the line of a branch is a click on the branch.
+        const line = this.branchAt(p.x, p.y);
+        if (line >= 0) this.cb.onFocus(this.state.focus === line ? -1 : line);
+        else this.cb.onSelect(-1);
+      }
     });
 
     on(c, 'contextmenu', (e) => {
       e.preventDefault();
       const p = this.local(e);
       if (p.y < TIMELINE_H) return;
-      const lc = this.labelAt(p.x, p.y);
+      const label = this.labelAt(p.x, p.y);
       const m = this.model;
-      const hit = lc < 0 && m ? pickCommit(m, this.cam, this.state.hidden, p.x, p.y) : -1;
-      const target: ContextTarget = lc >= 0 ? { kind: 'chain', index: lc } : hit >= 0 ? { kind: 'commit', index: hit } : { kind: 'map' };
+      const tag = this.tagAt(p.x, p.y);
+      const hit = tag >= 0 || label >= 0 || !m ? tag : pickCommit(m, this.cam, this.state.hidden, p.x, p.y);
+      const branch = hit < 0 ? this.branchAt(p.x, p.y) : -1;
+      const target: ContextTarget = hit >= 0 ? { kind: 'commit', index: hit } : branch >= 0 ? { kind: 'chain', index: branch } : { kind: 'map' };
       this.emitHover(null);
       this.cb.onContext(target, e.clientX, e.clientY);
     });
@@ -370,7 +570,7 @@ export class MapController {
     on(c, 'dblclick', (e) => {
       const p = this.local(e);
       if (p.y < TIMELINE_H) this.fitTime();
-      else this.fly(this.cam.zoomedAt(p.x, p.y, 2));
+      else if (this.tagAt(p.x, p.y) < 0 && this.branchAt(p.x, p.y) < 0) this.fly(this.cam.zoomedAt(p.x, p.y, 2));
     });
 
     on(
@@ -385,86 +585,100 @@ export class MapController {
           this.pan(-(e.deltaY + e.deltaX) * unit, 0);
           return;
         }
-        const f = Math.exp(-e.deltaY * unit * 0.0015);
+        // Two fingers sideways on a touchpad.
+        if (!e.ctrlKey && Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+          this.pan(-e.deltaX * unit, 0);
+          return;
+        }
+        // Pinching on a touchpad arrives as Ctrl + scroll, in small steps.
+        const f = Math.exp(-e.deltaY * unit * (e.ctrlKey ? 0.01 : 0.0015));
+        this.pointer = p;
         // Over the timeline (or with Alt), zoom time only, like a chart axis.
         this.cam.set(p.y < TIMELINE_H || e.altKey ? this.cam.stretchedAt(p.x, f) : this.cam.zoomedAt(p.x, p.y, f));
+        this.hold();
         this.emitHover(null);
         this.dirty = true;
       },
       { passive: false },
     );
 
-    on(mini, 'click', (e) => {
+    const lookAt = (e: PointerEvent, glide: boolean) => {
       const r = mini.getBoundingClientRect();
       const w = this.minimap.toWorld(e.clientX - r.left, e.clientY - r.top);
-      this.fly(this.cam.viewAt(w.x, w.y, this.cam.k, this.cam.stretch, this.W / 2, TIMELINE_H + (this.H - TIMELINE_H) / 2));
+      const v = this.cam.viewAt(w.x, w.y, this.cam.kx, this.cam.ky, this.W / 2, this.middle);
+      if (glide) this.fly(v);
+      else {
+        this.cam.set(v);
+        this.dirty = true;
+      }
+    };
+    on(mini, 'pointerdown', (e) => {
+      mini.setPointerCapture(e.pointerId);
+      lookAt(e, true);
+    });
+    on(mini, 'pointermove', (e) => {
+      if (e.buttons & 1 && mini.hasPointerCapture(e.pointerId)) lookAt(e, false);
     });
   }
 
   private updateHover(x: number, y: number): void {
     const m = this.model;
     if (!m) return;
+    this.pointer = { x, y };
     const axis = y < TIMELINE_H;
-    let hover = -1;
-    let chain = -1;
-    let stub: Stub | null = null;
-    let work = false;
-    if (!axis) {
-      chain = this.labelAt(x, y);
-      const w = this.work;
-      work = !!w && x >= w.x && x <= w.x + w.w && y >= w.y && y <= w.y + w.h;
-      if (chain < 0 && !work) stub = this.stubs.find((s) => (s.x - x) ** 2 + (s.y - y) ** 2 < 110) ?? null;
-      if (chain < 0 && !stub && !work) hover = pickCommit(m, this.cam, this.state.hidden, x, y);
-    }
-    if (axis !== this.axisHover || chain !== this.hoverChain || hover !== this.hover || stub !== this.hoverStub) this.dirty = true;
+    const tag = axis ? -1 : this.tagAt(x, y);
+    const work = !axis && tag < 0 && !!this.hits.work && inside(this.hits.work, x, y);
+    const free = !axis && tag < 0 && !work;
+    const label = free ? this.labelAt(x, y) : -1;
+    const stub = free && label < 0 ? (this.hits.stubs.find((s) => (s.x - x) ** 2 + (s.y - y) ** 2 < 110) ?? null) : null;
+    const hover = free && label < 0 && !stub ? pickCommit(m, this.cam, this.state.hidden, x, y) : -1;
+    const chain = label >= 0 ? label : hover >= 0 ? m.data.commits[hover].chain : free && !stub ? pickBranch(m, this.cam, this.state.hidden, x, y) : -1;
+    if (axis !== this.axisHover || chain !== this.hoverChain || hover !== this.hover || tag !== this.hoverTag || stub?.target !== this.hoverStub?.target) this.dirty = true;
     this.axisHover = axis;
     this.hoverChain = chain;
     this.hover = hover;
+    this.hoverTag = tag;
     this.hoverStub = stub;
-    this.canvas.style.cursor = axis ? 'ew-resize' : chain >= 0 || hover >= 0 || stub || work ? 'pointer' : '';
-    if (hover >= 0) this.emitHover({ kind: 'commit', index: hover, x, y });
+    this.canvas.style.cursor = axis ? 'ew-resize' : chain >= 0 || hover >= 0 || tag >= 0 || stub || work ? 'pointer' : '';
+    if (hover >= 0 || tag >= 0) this.emitHover({ kind: 'commit', index: hover >= 0 ? hover : tag, x, y });
     else if (stub) this.emitHover({ kind: 'stub', stub, x, y });
     else if (work) this.emitHover({ kind: 'work', x, y });
+    else if (chain >= 0) this.emitHover({ kind: 'branch', index: chain, x, y });
     else this.emitHover(null);
   }
 
   // --- Frame ------------------------------------------------------------------------------
 
-  private reserved(): Rect[] {
-    return [
-      { x: this.W - 52, y: TIMELINE_H, w: 52, h: 170 },
-      { x: this.W - MINI_W - 24, y: this.H - MINI_H - 24, w: MINI_W + 24, h: MINI_H + 24 },
-      { x: 0, y: this.H - 34, w: 260, h: 34 },
-    ];
+  private photo(i: number): HTMLImageElement | null {
+    const c = this.model!.data.commits[i];
+    return this.photos.of({ key: this.cb.personKey(c.author, c.email), email: c.email, hash: c.hash });
   }
 
   private frame(now: number): void {
     if (this.paused) return;
-    const moving = this.cam.step(now);
+    // Another zoom has room for other names. The step in between keeps rows from jumping back and forth.
+    if (this.model && !this.cam.flying && Math.abs(Math.log2(this.cam.kx) - this.zoomStep) > 0.4) this.settle(this.cam.kx, true);
+    const flying = this.cam.step(now);
+    const moving = this.glide(now) || flying;
     const m = this.model;
     if (!m || !(this.dirty || moving)) return;
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    const res = drawFrame(this.ctx, this.W, this.H, this.cam, this.theme, m, {
+    const { head, ...hits } = drawFrame(this.ctx, this.W, this.H, this.cam, this.theme, m, {
       ...this.state,
       hoverChain: this.hoverChain,
       hover: this.hover,
+      hoverTag: this.hoverTag,
       hoverStub: this.hoverStub,
       axisActive: this.axisHover || !!this.drag?.axis,
-      reserved: this.reserved(),
+      photo: (i) => this.photo(i),
     });
-    this.labels = res.labels;
-    this.stubs = res.stubs;
-    this.work = res.work;
-    this.placeGlow(res.head);
+    this.hits = hits;
+    this.photos.ask();
+    this.placeGlow(head);
     this.minimap.draw(this.cam, this.W, this.H, this.theme);
-    const level = res.level === 'lines' ? 'branches' : res.level === 'messages' ? 'messages' : 'commits';
-    const status = `Time ${Math.round(this.cam.kx * 100)}% · lanes ${Math.round(this.cam.ky * 100)}% · ${level}`;
-    if (status !== this.lastStatus) {
-      this.lastStatus = status;
-      this.cb.onStatus(status);
-    }
     this.dirty = false;
-    if (moving) this.wake();
+    // The zoom may have ended a little past the step the rows are for.
+    if (moving || (!this.cam.flying && Math.abs(Math.log2(this.cam.kx) - this.zoomStep) > 0.4)) this.wake();
   }
 
   private placeGlow(head: FrameResult['head']): void {

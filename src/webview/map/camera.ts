@@ -1,48 +1,43 @@
 /**
  * Pan and zoom, like a chart with two axes.
  *
- * - `k` is the overall zoom (mouse wheel over the map, +/- buttons).
- * - `stretch` scales time only (dragging or scrolling on the timeline).
- * - Lanes never get closer than a few pixels, so zoomed far out you still see
- *   separate branches (`MIN_KY`).
+ * - `kx` scales time. Zooming is mostly about time: it goes from years on one
+ *   screen to a few commits.
+ * - `ky` scales the rows. It follows along slowly and stays in a small range,
+ *   so names never get too small to read or needlessly far apart.
  */
 
 export interface View {
-  k: number;
-  stretch: number;
+  kx: number;
+  ky: number;
   tx: number;
   ty: number;
 }
 
-export const MAX_ZOOM = 5;
-export const MIN_KY = 0.36;
-export const MIN_KX = 0.01;
+export const MIN_KX = 0.004;
+export const MAX_KX = 8;
+export const MIN_KY = 0.42;
+export const MAX_KY = 1.7;
 
-export const scaleX = (v: View) => v.k * v.stretch;
-export const scaleY = (v: View) => Math.max(v.k, MIN_KY);
+const between = (lo: number, x: number, hi: number) => Math.max(lo, Math.min(hi, x));
+/** How far apart rows are at a time scale. Zooming out and back in must end where it began, so this has the limits built in. */
+const rowsAt = (kx: number) => between(MIN_KY, Math.pow(kx, 0.4), MAX_KY);
 
 export class Camera implements View {
-  k = 1;
-  stretch = 1;
+  kx = 1;
+  ky = 1;
   tx = 0;
   ty = 0;
   private anim: { from: View; to: View; t0: number; ms: number } | null = null;
 
-  get kx(): number {
-    return scaleX(this);
-  }
-  get ky(): number {
-    return scaleY(this);
-  }
-
   snapshot(): View {
-    return { k: this.k, stretch: this.stretch, tx: this.tx, ty: this.ty };
+    return { kx: this.kx, ky: this.ky, tx: this.tx, ty: this.ty };
   }
 
   set(v: View): void {
     this.anim = null;
-    this.k = v.k;
-    this.stretch = v.stretch;
+    this.kx = v.kx;
+    this.ky = v.ky;
     this.tx = v.tx;
     this.ty = v.ty;
   }
@@ -64,49 +59,38 @@ export class Camera implements View {
   step(now: number): boolean {
     const a = this.anim;
     if (!a) return false;
-    const p = Math.min(1, (now - a.t0) / a.ms);
-    const e = 1 - Math.pow(1 - p, 3);
-    const logLerp = (x: number, y: number) => Math.exp(Math.log(x) + (Math.log(y) - Math.log(x)) * e);
-    const lerp = (x: number, y: number) => x + (y - x) * e;
-    // Move the world point at the screen origin in a straight line while zooming.
-    const wx = lerp(-a.from.tx / scaleX(a.from), -a.to.tx / scaleX(a.to));
-    const wy = lerp(-a.from.ty / scaleY(a.from), -a.to.ty / scaleY(a.to));
-    this.k = logLerp(a.from.k, a.to.k);
-    this.stretch = logLerp(a.from.stretch, a.to.stretch);
-    this.tx = -wx * this.kx;
-    this.ty = -wy * this.ky;
+    const p = Math.max(0, Math.min(1, (now - a.t0) / a.ms));
     if (p >= 1) {
       this.set(a.to);
       return false;
     }
+    const e = 1 - Math.pow(1 - p, 3);
+    const logLerp = (x: number, y: number) => Math.exp(Math.log(x) + (Math.log(y) - Math.log(x)) * e);
+    const lerp = (x: number, y: number) => x + (y - x) * e;
+    // Move the world point at the screen origin in a straight line while zooming.
+    const wx = lerp(-a.from.tx / a.from.kx, -a.to.tx / a.to.kx);
+    const wy = lerp(-a.from.ty / a.from.ky, -a.to.ty / a.to.ky);
+    this.kx = logLerp(a.from.kx, a.to.kx);
+    this.ky = logLerp(a.from.ky, a.to.ky);
+    this.tx = -wx * this.kx;
+    this.ty = -wy * this.ky;
     return true;
   }
 
-  /** Keeps k and the time scale inside sensible bounds. */
-  clamp(v: View): View {
-    const k = Math.max(0.02, Math.min(MAX_ZOOM, v.k));
-    const kx = Math.max(MIN_KX, Math.min(MAX_ZOOM * 2, k * v.stretch));
-    return { ...v, k, stretch: kx / k };
-  }
-
   /** A view where world point (x, y) sits at screen point (sx, sy). */
-  viewAt(x: number, y: number, k: number, stretch: number, sx: number, sy: number): View {
-    const v = this.clamp({ k, stretch, tx: 0, ty: 0 });
-    return { ...v, tx: sx - x * scaleX(v), ty: sy - y * scaleY(v) };
+  viewAt(x: number, y: number, kx: number, ky: number, sx: number, sy: number): View {
+    const v = { kx: between(MIN_KX, kx, MAX_KX), ky: between(MIN_KY, ky, MAX_KY) };
+    return { ...v, tx: sx - x * v.kx, ty: sy - y * v.ky };
   }
 
-  /** Zooms both axes by f, keeping the screen point (px, py) still. */
+  /** Zooms by f, keeping the screen point (px, py) still. */
   zoomedAt(px: number, py: number, f: number): View {
-    const wx = (px - this.tx) / this.kx;
-    const wy = (py - this.ty) / this.ky;
-    const v = this.clamp({ k: this.k * f, stretch: this.stretch, tx: 0, ty: 0 });
-    return { ...v, tx: px - wx * scaleX(v), ty: py - wy * scaleY(v) };
+    const kx = between(MIN_KX, this.kx * f, MAX_KX);
+    return this.viewAt((px - this.tx) / this.kx, (py - this.ty) / this.ky, kx, (this.ky * rowsAt(kx)) / rowsAt(this.kx), px, py);
   }
 
   /** Stretches time only by f, keeping screen x = px still. */
   stretchedAt(px: number, f: number): View {
-    const wx = (px - this.tx) / this.kx;
-    const v = this.clamp({ k: this.k, stretch: this.stretch * f, tx: 0, ty: this.ty });
-    return { ...v, tx: px - wx * scaleX(v), ty: this.ty };
+    return this.viewAt((px - this.tx) / this.kx, 0, this.kx * f, this.ky, px, this.ty);
   }
 }

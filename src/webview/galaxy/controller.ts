@@ -33,6 +33,8 @@ export interface PullLook {
 }
 
 export interface GalaxyCallbacks extends MapCallbacks {
+  /** How far away the camera is. */
+  onStatus(text: string): void;
   /** A moon was clicked: open that commit on GitHub. */
   onOpenUrl(url: string): void;
   /** False while a menu or dialog is open, so flying keys do nothing. */

@@ -11,6 +11,8 @@ export interface Preferences {
   view: 'list' | 'map' | 'galaxy';
   /** The person has moved around the galaxy, so it no longer explains how. */
   galaxyKnown: boolean;
+  /** Kinds of branches left off the map: 'active', 'quiet' or 'merged'. */
+  mapOff: string[];
   /** What the colour of a pull request's star means. */
   starColor: 'folder' | 'author';
 }
@@ -40,6 +42,7 @@ export const DEFAULT_PREFS: Preferences = {
   folded: ['merged', 'tags'],
   view: 'list',
   galaxyKnown: false,
+  mapOff: [],
   starColor: 'folder',
 };
 export const DEFAULT_REPO: RepoSettings = { hidden: [], author: null };

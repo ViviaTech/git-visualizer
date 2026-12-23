@@ -13,16 +13,18 @@ import { buildModel } from '../map/model';
 import { readTheme } from '../map/theme';
 import { Compare } from './Compare';
 import { Details } from './Details';
-import { plural, relTime } from './format';
+import { plural } from './format';
 import { Help } from './Help';
 import { Icon } from './icons';
 import { Legend } from './Legend';
+import { MapLegend } from './MapLegend';
 import { ContextMenu, type MenuItem } from './Menu';
 import { NewsChip, useFresh } from './News';
 import { PeoplePopover, people, personKey } from './People';
 import { PullsPopover, matchPulls, pullTip } from './Pulls';
 import { Search } from './Search';
 import { Sidebar } from './Sidebar';
+import { Tooltip } from './Tooltip';
 import { usePullStars } from './usePullStars';
 import { loadSettings, openRepoSettings, post, saveSettings } from './vscode';
 
@@ -48,7 +50,6 @@ export function App() {
   const [selected, setSelected] = useState(-1);
   const [details, setDetails] = useState<Map<string, CommitDetails>>(new Map());
   const [hover, setHover] = useState<Hover | null>(null);
-  const [zoomText, setZoomText] = useState('');
   const [galaxyText, setGalaxyText] = useState('');
   const [help, setHelp] = useState(false);
   const [toast, setToast] = useState('');
@@ -124,6 +125,13 @@ export function App() {
     if (graph) graph.chains.forEach((c, i) => settings.hidden.includes(c.name) && !c.isHead && set.add(i));
     return set;
   }, [graph, settings.hidden]);
+  /** On the map, whole kinds of branches can be off too. */
+  const mapHidden = useMemo(() => {
+    if (!model || !settings.mapOff.length) return hidden;
+    const set = new Set(hidden);
+    model.states.forEach((s, i) => settings.mapOff.includes(s) && !model.data.chains[i].isHead && set.add(i));
+    return set;
+  }, [model, hidden, settings.mapOff]);
 
   // --- Author filter and pull requests ------------------------------------------------
   const personList = useMemo(() => (graph ? people(graph) : []), [graph]);
@@ -202,8 +210,9 @@ export function App() {
       },
       onFocus: (i) => setFocus(i),
       onHover: setHover,
-      onStatus: setZoomText,
       onOpenChanges: () => post({ type: 'openChanges' }),
+      onNeedPhotos: (people) => post({ type: 'avatars', people }),
+      personKey,
     });
     ctrl.current = c;
     return () => c.dispose();
@@ -216,7 +225,7 @@ export function App() {
     if (!model) return;
     const same = lastSnapshot.current === snapshot;
     lastSnapshot.current = snapshot;
-    ctrl.current?.setModel(model, keepView || same);
+    ctrl.current?.setModel(model, keepView || same, { ...mapState(), hidden: mapHidden });
   }, [model]);
 
   const mapState = () => ({
@@ -231,9 +240,14 @@ export function App() {
     pulls: pullNumbers,
     fresh: fresh?.mask ?? null,
   });
+  /** Where to go once a kind of branch that was off is back on the map. */
+  const flyNext = useRef<(() => void) | null>(null);
   useEffect(() => {
-    ctrl.current?.setState(mapState());
-  }, [focus, selected, compare, hidden, settings.dimMerged, payload?.uncommitted, masks, pullNumbers, fresh]);
+    ctrl.current?.setState({ ...mapState(), hidden: mapHidden });
+    flyNext.current?.();
+    flyNext.current = null;
+  }, [focus, selected, compare, mapHidden, settings.dimMerged, payload?.uncommitted, masks, pullNumbers, fresh]);
+  useEffect(() => ctrl.current?.setPhotos(avatars), [avatars]);
 
   // --- List view ---------------------------------------------------------------------
   const isList = settings.view === 'list';
@@ -406,6 +420,7 @@ export function App() {
       else if (m.type === 'photosChanged') {
         setAvatars(new Map());
         list.current?.askPhotosAgain();
+        ctrl.current?.askPhotosAgain();
       } else if (m.type === 'pulls') setPulls(m.pulls);
       else if (m.type === 'fetched') {
         setFetching(null);
@@ -428,18 +443,27 @@ export function App() {
   }, [toast]);
 
   // --- Actions ------------------------------------------------------------------------
+  const offRef = useRef<{ states: string[]; off: string[] }>({ states: [], off: [] });
+  offRef.current = { states: model?.states ?? [], off: settings.mapOff };
+  /** Goes somewhere on the map or in the galaxy. When the map leaves that kind of branch out, it comes back first. */
+  const flyTo = (chain: number, go: () => void) => {
+    const { states, off } = offRef.current;
+    if (viewRef.current !== 'map' || !off.includes(states[chain]) || graphRef.current?.chains[chain].isHead) return go();
+    flyNext.current = go;
+    update({ mapOff: off.filter((k) => k !== states[chain]) });
+  };
   const focusChain = useCallback((i: number, fly = true) => {
     setFocus(i);
     if (i < 0 || !fly) return;
     const g = graphRef.current;
     if (viewRef.current === 'list') {
       if (g) list.current?.scrollToCommit(g.chains[i].tip);
-    } else viewer()?.flyToChain(i);
+    } else flyTo(i, () => viewer()?.flyToChain(i));
   }, []);
   const goToCommit = useCallback((i: number) => {
     select(i);
     if (viewRef.current === 'list') list.current?.scrollToCommit(i);
-    else viewer()?.flyToCommit(i);
+    else flyTo(graphRef.current?.commits[i]?.chain ?? -1, () => viewer()?.flyToCommit(i));
   }, []);
   // The branch of a pull request arrived: go there, unless you moved on to something else.
   useEffect(() => {
@@ -582,6 +606,14 @@ export function App() {
       // The galaxy flies with W A S D Q E and handles those itself.
       if (isGalaxy && !help && /^Key[WASDQE]$/.test(e.code)) return;
       const c = isGalaxy ? null : ctrl.current;
+      /** On the map, arrows walk from the selected commit, or move the map when there is none. */
+      const arrow = (dir: 'newer' | 'older' | 'up' | 'down', dx: number, dy: number) => {
+        if (selected < 0) return c?.pan(dx, dy);
+        const next = c?.neighbour(selected, dir) ?? -1;
+        if (next < 0) return;
+        select(next);
+        c?.reveal(next);
+      };
       const nextView = () => update({ view: VIEWS[(VIEWS.indexOf(settings.view) + 1) % VIEWS.length] });
       const keys: Record<string, () => void> = {
         '+': () => viewer()?.zoom(1.5),
@@ -601,10 +633,10 @@ export function App() {
         '?': () => setHelp(true),
         a: () => setPopover('people'),
         A: () => setPopover('people'),
-        ArrowLeft: () => (isGalaxy ? step(1) : c?.pan(90, 0)),
-        ArrowRight: () => (isGalaxy ? step(-1) : c?.pan(-90, 0)),
-        ArrowUp: () => (isList || isGalaxy ? step(-1) : c?.pan(0, 90)),
-        ArrowDown: () => (isList || isGalaxy ? step(1) : c?.pan(0, -90)),
+        ArrowLeft: () => (isGalaxy ? step(1) : isList ? undefined : arrow('newer', 90, 0)),
+        ArrowRight: () => (isGalaxy ? step(-1) : isList ? undefined : arrow('older', -90, 0)),
+        ArrowUp: () => (isList || isGalaxy ? step(-1) : arrow('up', 0, 90)),
+        ArrowDown: () => (isList || isGalaxy ? step(1) : arrow('down', 0, -90)),
         ...(isList && {
           PageUp: () => step(-(list.current?.page ?? 1)),
           PageDown: () => step(list.current?.page ?? 1),
@@ -635,7 +667,7 @@ export function App() {
   // --- View ---------------------------------------------------------------------------------
   const colors = model?.colors ?? [];
   const headChain = graph && graph.head >= 0 ? graph.chains[graph.commits[graph.head].chain] : null;
-  const openCount = graph ? graph.chains.filter((c) => c.nameSource === 'ref' && !c.merged && c.kind !== 'tag').length : 0;
+  const openCount = model ? model.states.filter((s) => s === 'active' || s === 'quiet').length : 0;
 
   /** Details of the selected commit, or of the comparison. */
   const panel = (
@@ -870,8 +902,15 @@ export function App() {
             <Icon name="target" />
           </button>
         </div>
-        <div class="zoom-chip">{isGalaxy ? galaxyText : zoomText}</div>
-        <canvas ref={miniRef} class="minimap" title="Overview: click to jump" />
+        {isGalaxy && <div class="zoom-chip">{galaxyText}</div>}
+        {settings.view === 'map' && model && (
+          <MapLegend
+            states={model.states}
+            off={settings.mapOff}
+            onToggle={(kind) => update({ mapOff: settings.mapOff.includes(kind) ? settings.mapOff.filter((k) => k !== kind) : [...settings.mapOff, kind] })}
+          />
+        )}
+        <canvas ref={miniRef} class="minimap" title="Overview: click or drag to look around" />
         <div class="stage-chips">
           {focus >= 0 && graph && graph.chains[focus] && (
             <div class="focus-chip">
@@ -905,7 +944,7 @@ export function App() {
             </div>
           )}
         </div>
-        {hover && graph && <Tooltip hover={hover} graph={graph} colors={colors} fresh={fresh?.mask} />}
+        {hover && graph && model && <Tooltip hover={hover} graph={graph} model={model} fresh={fresh?.mask} matched={matched} />}
         {status.kind === 'loading' && !graph && (
           <div class="overlay" role="status">
             <span class="spinner" />
@@ -981,42 +1020,6 @@ export function App() {
       {more && <ContextMenu x={more.x} y={more.y} items={moreMenu()} onClose={() => setMore(null)} />}
 
       {help && <Help galaxy={isGalaxy} pulls={!!pullStars.numbers} onClose={() => setHelp(false)} />}
-    </div>
-  );
-}
-
-function Tooltip({ hover, graph, colors, fresh }: { fresh?: Uint8Array; hover: Hover; graph: NonNullable<ReturnType<typeof computeLayout>>; colors: string[] }) {
-  let title = '';
-  let meta = '';
-  let color = '';
-  if (hover.kind === 'commit') {
-    const c = graph.commits[hover.index];
-    title = c.subject || '(no message)';
-    meta = `${c.author} · ${relTime(c.time)}`;
-    color = colors[c.chain];
-    meta += ` · ${graph.chains[c.chain].name}${fresh?.[hover.index] ? ' · new since your last visit' : ''}`;
-  } else if (hover.kind === 'stub') {
-    const s = hover.stub;
-    const t = graph.commits[s.target];
-    const name = graph.chains[s.chain].name;
-    color = colors[s.chain];
-    title = s.kind === 'merge' ? `${name} was merged` : s.kind === 'mergeEnd' ? `Merge of ${name}` : s.kind === 'fork' ? `${name} started here` : `Start of ${name}`;
-    meta = `${s.kind === 'merge' || s.kind === 'forkEnd' ? 'Continues' : 'Comes from'} ${relTime(t.time)} · click to jump there`;
-  } else if (hover.kind === 'moon') {
-    title = hover.commit.subject || '(no message)';
-    meta = `${hover.commit.author} · ${relTime(hover.commit.time)} · click to open on GitHub`;
-  } else {
-    title = 'Uncommitted changes';
-    meta = 'Click to open Source Control';
-  }
-  const x = Math.min(hover.x + 16, (document.querySelector('.stage') as HTMLElement).clientWidth - 300);
-  return (
-    <div class="tip" style={{ transform: `translate(${Math.max(6, x)}px, ${hover.y + 18}px)` }}>
-      <div class="tip-title">
-        {color && <span class="dot" style={{ background: color }} />}
-        {title}
-      </div>
-      <div class="tip-meta">{meta}</div>
     </div>
   );
 }

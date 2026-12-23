@@ -538,7 +538,7 @@ canvas.map {
 .map-controls {
   position: absolute;
   right: 10px;
-  top: 40px;
+  top: 78px;
   display: flex;
   flex-direction: column;
   padding: 3px;
@@ -562,6 +562,70 @@ canvas.map {
   pointer-events: none;
 }
 
+/* Kinds of branches, to show or hide. */
+.map-legend {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 2px 8px var(--shadow);
+  font-size: 12px;
+  cursor: default;
+}
+
+.map-legend button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 10px 0 8px;
+  border-radius: 5px;
+  white-space: nowrap;
+}
+
+.map-legend button:hover {
+  background: var(--hover);
+}
+
+.map-legend .off {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.map-legend .off .mk {
+  opacity: 0.4;
+}
+
+.mk path {
+  fill: none;
+  stroke-width: 2.5;
+  stroke-linecap: round;
+}
+
+.mk path.mk-merged {
+  stroke-width: 1.5;
+}
+
+.mk-active {
+  stroke: var(--link);
+  fill: var(--link);
+}
+
+.mk-quiet,
+.mk-merged {
+  stroke: var(--muted);
+  fill: var(--muted);
+}
+
+.minimap[hidden] {
+  display: none;
+}
+
 .minimap {
   position: absolute;
   right: 10px;
@@ -576,7 +640,7 @@ canvas.map {
 .stage-chips {
   position: absolute;
   left: 50%;
-  top: 42px;
+  bottom: 60px;
   transform: translateX(-50%);
   display: flex;
   flex-direction: column;
@@ -637,6 +701,17 @@ canvas.map {
   z-index: 10;
 }
 
+/* It covers other names, so it waits until you mean it. */
+.tip-branch {
+  animation: appear 90ms 260ms ease-out both;
+}
+
+@keyframes appear {
+  from {
+    opacity: 0;
+  }
+}
+
 .tip-title {
   display: flex;
   align-items: center;
@@ -647,6 +722,39 @@ canvas.map {
 
 .tip-meta {
   margin-top: 2px;
+  color: var(--muted);
+}
+
+.tip-pull,
+.tip-who {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.tip-pull {
+  align-items: baseline;
+}
+
+.tip-who .avatar + .avatar {
+  margin-left: -10px;
+}
+
+.tip-far {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 8px;
+  margin: 8px 0;
+}
+
+.tip-far dt {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.tip-far dd {
+  margin: 0;
   color: var(--muted);
 }
 
@@ -1600,7 +1708,6 @@ canvas.map {
 }
 
 .stage.list-mode .stage-chips {
-  top: auto;
   bottom: 16px;
   z-index: 2;
 }
@@ -1654,6 +1761,7 @@ canvas.map {
 
 .stage.galaxy-mode .stage-chips {
   top: 12px;
+  bottom: auto;
 }
 
 /* How to move, until you move for the first time. */
@@ -1905,6 +2013,11 @@ canvas.map {
   }
 
   .news-who {
+    display: none;
+  }
+
+  .stage:has(.map-legend) .minimap,
+  .map-legend .mk {
     display: none;
   }
 
