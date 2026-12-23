@@ -33,7 +33,7 @@ export function findMainRef(refs: RawRef[], headBranch: string | null): RawRef |
   for (const n of MAIN_NAMES) {
     const r = refs.find((x) => x.kind === 'branch' && x.name === n);
     if (r) return r;
-  }  const raw = [...snap.commits].reverse();  const raw = [...snap.commits].reverse();  const raw = [...snap.commits].reverse();  const raw = [...snap.commits].reverse();
+  }
   for (const n of MAIN_NAMES) {
     const r = refs.find((x) => x.kind === 'remote' && x.name.endsWith('/' + n));
     if (r) return r;
