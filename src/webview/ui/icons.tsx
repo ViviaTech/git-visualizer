@@ -62,10 +62,11 @@ const paths: Record<string, JSX.Element> = {
       <circle cx="10" cy="8" r="4.2" />
     </>
   ),
-  fade: (
+  sliders: (
     <>
-      <path d="M2 8h12" />
-      <path d="M2 4h5M2 12h5" opacity=".45" />
+      <path d="M2 5h5.5M11.5 5H14M2 11h2.5M8.5 11H14" />
+      <circle cx="9.5" cy="5" r="2" />
+      <circle cx="6.5" cy="11" r="2" />
     </>
   ),
   branch: (
@@ -108,6 +109,30 @@ const paths: Record<string, JSX.Element> = {
     </>
   ),
   external: <path d="M9.5 2.5h4v4M13.5 2.5 8 8M11.5 9.5v3a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h3" />,
+  arrowUp: <path d="M8 13.5v-11M4 6.5l4-4 4 4" />,
+  publish: <path d="M8 10.5v-8M5 5.5l3-3 3 3M2.5 10v2.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V10" />,
+  stash: <path d="M2.5 9h3l1 2h3l1-2h3M2.5 9l1.7-5.5h7.6L13.5 9v3a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1Z" />,
+  history: (
+    <>
+      <path d="M2.5 3v3h3" />
+      <path d="M2.8 6a5.6 5.6 0 1 1-.4 2.6M8 5v3.3l2.2 1.4" />
+    </>
+  ),
+  undo: <path d="M5.5 3l-3 3 3 3M2.5 6h6.2a4 4 0 0 1 0 8H6" />,
+  pick: (
+    <>
+      <circle cx="4" cy="11.5" r="2.2" />
+      <circle cx="11" cy="12" r="2.2" />
+      <path d="M4.4 9.3C5 6.5 7 4 11.5 2.5c-1.1 2.5-1.2 5-.7 7.3" />
+    </>
+  ),
+  colour: <path d="M8 2S3.5 6.7 3.5 9.7a4.5 4.5 0 0 0 9 0C12.5 6.7 8 2 8 2ZM8 11.8a2.2 2.2 0 0 1-2.2-2.2" />,
+  running: (
+    <>
+      <circle cx="8" cy="8" r="5.5" stroke-dasharray="3 2.7" />
+      <circle cx="8" cy="8" r="1.2" />
+    </>
+  ),
   arrowDown: <path d="M8 2.5v11M4 9.5l4 4 4-4" />,
   compare: (
     <>

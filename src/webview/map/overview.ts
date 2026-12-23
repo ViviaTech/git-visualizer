@@ -168,12 +168,14 @@ export class Overview {
       const x = SIDE + k * PITCH;
       const inside = x + BAR > x0 && x < x1;
       const h = height(b.all);
-      ctx.globalAlpha = data.match ? 0.22 : k === this.hover ? 1 : inside ? 0.85 : 0.35;
-      ctx.fillStyle = bars;
+      // Colour is for the part that shows.
+      ctx.globalAlpha = data.match ? 0.22 : k === this.hover ? 1 : inside ? 0.9 : 0.4;
+      ctx.fillStyle = inside ? bars : t.muted;
       ctx.fillRect(x, FLOOR - h, BAR, h);
       if (b.match) {
         const m = height(b.match);
         ctx.globalAlpha = inside ? 1 : 0.6;
+        ctx.fillStyle = bars;
         ctx.fillRect(x, FLOOR - m, BAR, m);
       }
       if (b.fresh) {

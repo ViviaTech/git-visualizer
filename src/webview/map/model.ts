@@ -1,11 +1,15 @@
 /** Data prepared once per graph so each frame only has to draw. */
 import { Distances, branchStates, type BranchState } from '../../core/branches';
+import type { Hue, Look } from '../../core/settings';
 import type { GraphData, GraphRef } from '../../core/types';
 import { endsOf, type Ends } from './rows';
 import { branchColor } from './theme';
 
 export interface Model {
   data: GraphData;
+  palette: Look['palette'];
+  /** Colours someone gave to branches. */
+  picked: Record<string, Hue>;
   colors: string[];
   states: BranchState[];
   distances: Distances;
@@ -18,7 +22,7 @@ export interface Model {
   refsAt: Map<number, GraphRef[]>;
 }
 
-export function buildModel(data: GraphData, dark: boolean): Model {
+export function buildModel(data: GraphData, dark: boolean, palette: Look['palette'] = 'soft', picked: Record<string, Hue> = {}): Model {
   const { chains, commits, edges } = data;
   const states = branchStates(data);
   const ends = endsOf(data);
@@ -39,7 +43,9 @@ export function buildModel(data: GraphData, dark: boolean): Model {
   }
   return {
     data,
-    colors: chains.map((c) => branchColor(c.name, c.isMain, dark)),
+    palette,
+    picked,
+    colors: chains.map((c) => branchColor(c.name, c.isMain, dark, palette, picked)),
     states,
     distances: new Distances(data),
     ends,
@@ -50,5 +56,5 @@ export function buildModel(data: GraphData, dark: boolean): Model {
 }
 
 export function recolor(m: Model, dark: boolean): void {
-  m.colors = m.data.chains.map((c) => branchColor(c.name, c.isMain, dark));
+  m.colors = m.data.chains.map((c) => branchColor(c.name, c.isMain, dark, m.palette, m.picked));
 }

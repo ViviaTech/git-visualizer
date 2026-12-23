@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { isPartialClone, readAreas, readNewSince, readRefs, readSizes, readSnapshot, readStats, readTips, readTouched, refKey, runGit } from '../src/git/repoReader';
+import { isPartialClone, readAreas, readFileHistory, readFiles, readNewSince, readRefs, readSizes, readSnapshot, readStashDetails, readStashes, readStats, readSync, readTips, readTouched, refKey, runGit } from '../src/git/repoReader';
 
 let dir = '';
 const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8' });
@@ -118,5 +118,78 @@ describe('what is new since last time', () => {
     expect(await news([...seen, gone])).toEqual(['Three, better']);
     expect(await news([gone])).toEqual([]);
     expect(await news([])).toEqual([]);
+  });
+});
+
+describe('files, stashes and the remote', () => {
+  const opts = { includeRemotes: true };
+  const commits: Record<string, string> = {};
+  const save = (name: string, path: string, text: string) => {
+    write(path, text);
+    commits[name] = commit(name);
+  };
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), 'ggm-files-'));
+    git('init', '-q', '-b', 'main');
+    git('config', 'user.name', 'T');
+    git('config', 'user.email', 't@example.com');
+    save('made', 'src/[old].ts', 'one\ntwo\nthree\nfour\n');
+    git('mv', 'src/[old].ts', 'src/new.ts');
+    commits.renamed = commit('renamed');
+    git('switch', '-q', '-c', 'side');
+    save('other', 'other.ts', 'x\n');
+    git('switch', '-q', 'main');
+    save('changed', 'src/new.ts', 'one\ntwo\nthree\nfive\n');
+    // The file is the same as on main, so this merge says nothing about it.
+    git('merge', '-q', '--no-ff', '-m', 'merge', 'side');
+    git('switch', '-q', '-c', 'away');
+    save('away', 'src/new.ts', 'one\ntwo\nthree\nsix\n');
+    git('switch', '-q', 'main');
+  }, 30000);
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+  const names = (hashes: string[]) => hashes.map((h) => Object.keys(commits).find((k) => commits[k] === h) ?? 'something else').sort();
+
+  it('finds who changed a file on any branch, also under its older name', async () => {
+    expect(names(await readFileHistory('git', dir, 'src/new.ts', opts))).toEqual(['away', 'changed', 'made', 'renamed']);
+    expect(names(await readFileHistory('git', dir, 'src/[old].ts', { ...opts, from: commits.made }))).toEqual(['made', 'renamed']);
+    expect(await readFileHistory('git', dir, 'nothing.ts', opts)).toEqual([]);
+    await expect(readFileHistory('git', dir, 'src/new.ts', { ...opts, from: '--output=x' })).rejects.toThrow();
+  });
+
+  it('lists files, new ones too', async () => {
+    write('ção.ts', 'new\n');
+    expect((await readFiles('git', dir)).sort()).toEqual(['other.ts', 'src/new.ts', 'ção.ts'].sort());
+    rmSync(join(dir, 'ção.ts'));
+  });
+
+  it('reads stashes with the files git did not know yet', async () => {
+    expect(await readStashes('git', dir)).toEqual([]);
+    const before = refKey(await readRefs('git', dir, true));
+    write('src/new.ts', 'one\n');
+    write('fresh.txt', 'a\nb\n');
+    git('stash', 'push', '-q', '-u', '-m', 'Half done');
+    const { stashes } = await readRefs('git', dir, true);
+    expect(stashes).toMatchObject([{ message: 'Half done', branch: 'main', base: git('rev-parse', 'HEAD').trim() }]);
+    expect(refKey(await readRefs('git', dir, true))).not.toBe(before);
+    const { files } = await readStashDetails('git', dir, stashes[0].hash);
+    expect(files.map((f) => [f.path, f.added, f.deleted, !!f.at])).toEqual([['src/new.ts', 0, 3, false], ['fresh.txt', 2, 0, true]]);
+    // A stash is not part of the history.
+    expect((await readSnapshot('git', dir, { maxCommits: 100, includeRemotes: true })).commits.some((c) => c.hash === stashes[0].hash)).toBe(false);
+  });
+
+  it('counts what is waiting on each side', async () => {
+    expect(await readSync('git', dir)).toBeNull();
+    git('remote', 'add', 'origin', 'https://example.com/x.git');
+    expect(await readSync('git', dir)).toEqual({ upstream: null, remote: 'origin', ref: 'refs/heads/main', ahead: 0, behind: 0 });
+    git('update-ref', 'refs/remotes/origin/trunk', commits.away);
+    git('config', 'branch.main.remote', 'origin');
+    git('config', 'branch.main.merge', 'refs/heads/trunk');
+    save('mine', 'mine.ts', 'x\n');
+    expect(await readSync('git', dir)).toEqual({ upstream: 'origin/trunk', remote: 'origin', ref: 'refs/heads/trunk', ahead: 1, behind: 1 });
+    // Someone deleted it over there.
+    git('update-ref', '-d', 'refs/remotes/origin/trunk');
+    expect(await readSync('git', dir)).toMatchObject({ upstream: null, remote: 'origin' });
+    git('switch', '-q', '--detach');
+    expect(await readSync('git', dir)).toBeNull();
   });
 });

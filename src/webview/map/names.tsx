@@ -25,6 +25,7 @@ export interface NameRow {
   name: string;
   /** Colours of the pill, as on the list. */
   plate: string;
+  /** Only for the row you choose, and in high contrast. */
   edge: string;
   ink: string;
   /** Below the name. The short one is for a narrow map. */
@@ -250,7 +251,7 @@ export function namesOf({ model, state: s, lanes, theme: t, lift, news, width, p
       y: rows.y[i],
       name: ch.name,
       plate: ch.isHead ? c : quiet ? quietPlate(c, on) : openPlate(c, on),
-      edge: ch.isHead ? c : withAlpha(c, quiet ? 0.28 : 0.65),
+      edge: t.plain ? withAlpha(c, 0.8) : 'transparent',
       ink: ch.isHead ? inkOn(c) : quiet ? quietInk(t) : t.fg,
       about: `${parts.join(', ') || 'Even with main'} · ${last}`,
       short: far && (far.ahead || far.behind) ? `↑${num(far.ahead)} ↓${num(far.behind)} · ${last}` : last,

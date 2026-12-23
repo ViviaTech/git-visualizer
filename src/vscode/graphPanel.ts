@@ -6,19 +6,22 @@ import { arrive, see } from '../core/visits';
 import type { API, Repository } from '../git/gitApi';
 import type { PullCommits, PullsInfo } from '../core/types';
 import { AVATAR_HOSTS, AvatarResolver } from '../git/avatars';
-import { PullCommitReader, fetchPulls, pickGitHubRemote, pickPullsRepo } from '../git/github';
+import { CheckReader, PullCommitReader, fetchPulls, pickGitHubRemote, pickPullsRepo } from '../git/github';
 import {
   firstParentOf,
   isPartialClone,
   readAreas,
   readCommitDetails,
   readCompare,
+  readFileHistory,
+  readFiles,
   readMe,
   readNewSince,
   readRefs,
   readRemotes,
   readSizes,
   readSnapshot,
+  readStashDetails,
   readStats,
   readTips,
   readTouched,
@@ -26,6 +29,7 @@ import {
 } from '../git/repoReader';
 import { runAction } from './actions';
 import { SettingsStore } from './settingsStore';
+import { runSync } from './sync';
 
 const REFRESH_DELAY_MS = 600;
 /** GitHub allows 60 requests an hour without signing in, so pull requests are cached. */
@@ -34,6 +38,7 @@ const PULLS_TTL_MS = 3 * 60 * 1000;
 /** Photos are looked up once per VS Code session and shared by all repositories. */
 const avatars = new AvatarResolver();
 const pullCommits = new PullCommitReader();
+const checks = new CheckReader();
 
 const seconds = () => Math.floor(Date.now() / 1000);
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -54,6 +59,8 @@ export class GraphPanel {
   /** The branches, tags and HEAD that are on the map now. */
   private shown: string | null = null;
   private ready = false;
+  /** A file whose history shows once the page is there. */
+  private file: string | null = null;
   /** The tab is in view and VS Code has the focus: you can see what's on it. */
   private watching: boolean;
   /** Where all branches and tags are in the history on screen. */
@@ -65,11 +72,13 @@ export class GraphPanel {
   private pulls: { key: string; at: number; info: PullsInfo } | null = null;
   private remotes: Promise<{ name: string; url: string }[]> | null = null;
 
-  static show(context: vscode.ExtensionContext, api: API, repo: Repository): void {
+  /** `file`: show its history, by its path from the top of the repository. */
+  static show(context: vscode.ExtensionContext, api: API, repo: Repository, file?: string): void {
     const { extensionUri } = context;
     if (GraphPanel.current) {
       GraphPanel.current.setRepository(repo);
       GraphPanel.current.panel.reveal(undefined, false);
+      if (file) GraphPanel.current.showFile(file);
       return;
     }
     const panel = vscode.window.createWebviewPanel(
@@ -83,6 +92,12 @@ export class GraphPanel {
       },
     );
     GraphPanel.current = new GraphPanel(panel, extensionUri, new SettingsStore(context), api, repo);
+    if (file) GraphPanel.current.showFile(file);
+  }
+
+  private showFile(path: string): void {
+    if (this.ready) this.post({ type: 'showFile', path });
+    else this.file = path;
   }
 
   static refresh(): void {
@@ -284,10 +299,13 @@ export class GraphPanel {
         this.ready = true;
         this.postRepoSettings();
         await this.load(false);
+        if (this.file) this.showFile(this.file);
+        this.file = null;
         break;
       case 'refresh':
         this.pulls = null;
         this.remotes = null;
+        checks.resume();
         await this.load(true);
         break;
       case 'markSeen':
@@ -297,7 +315,9 @@ export class GraphPanel {
         break;
       case 'details':
         try {
-          const details = await readCommitDetails(this.api.git.path, this.cwd, m.hash, m.firstParent);
+          const details = m.stash
+            ? await readStashDetails(this.api.git.path, this.cwd, m.hash)
+            : await readCommitDetails(this.api.git.path, this.cwd, m.hash, m.firstParent);
           this.post({ type: 'details', details });
         } catch (err) {
           this.post({ type: 'failed', key: m.hash, message: messageOf(err) });
@@ -328,6 +348,7 @@ export class GraphPanel {
           await vscode.authentication.getSession('github', ['repo'], { createIfNone: true });
           this.pulls = null;
           pullCommits.resume();
+          checks.resume();
           this.post({ type: 'signedIn' });
           await this.loadPulls(true);
         } catch {
@@ -346,6 +367,29 @@ export class GraphPanel {
           }
         } catch (err) {
           void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
+        }
+        break;
+      case 'sync':
+        await this.sync(m.way);
+        break;
+      case 'checks': {
+        const remote = isOn('showPullRequests') ? await this.githubRemote() : null;
+        this.post({ type: 'checks', checks: remote ? await checks.read(remote.repo, m.hashes, await this.githubToken()) : {} });
+        break;
+      }
+      case 'fileHistory':
+        try {
+          this.post({ type: 'fileHistory', path: m.path, hashes: await readFileHistory(this.api.git.path, this.cwd, m.path, { includeRemotes: isOn('showRemoteBranches'), from: m.from }) });
+        } catch (err) {
+          this.post({ type: 'fileHistory', path: m.path, hashes: null });
+          console.error('[git-graph-map] file history failed', err);
+        }
+        break;
+      case 'files':
+        try {
+          this.post({ type: 'files', paths: await readFiles(this.api.git.path, this.cwd) });
+        } catch (err) {
+          console.error('[git-graph-map] list of files failed', err);
         }
         break;
       case 'stats':
@@ -441,6 +485,19 @@ export class GraphPanel {
     if (cwd !== this.cwd) return;
     await this.load(true);
     this.post({ type: 'fetched', branch, ok: true, remotesOff: !isOn('showRemoteBranches') });
+  }
+
+  private async sync(way: 'push' | 'pull'): Promise<void> {
+    const { cwd, repo } = this;
+    try {
+      const text = await runSync(this.api.git.path, cwd, repo, way, this.headBranch);
+      if (text && cwd === this.cwd) this.post({ type: 'toast', text });
+    } catch (err) {
+      void vscode.window.showErrorMessage(messageOf(err));
+    }
+    // Also when it failed: a fetch may have worked before that.
+    if (cwd === this.cwd) await this.loadIfChanged();
+    this.post({ type: 'synced' });
   }
 
   private async readPullCommits(numbers: number[]): Promise<Record<number, PullCommits>> {

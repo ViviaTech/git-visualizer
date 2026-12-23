@@ -20,7 +20,7 @@ const defaultRepo = openRepo(git, process.argv[2] ?? join(here, 'test-repo'), jo
 const coreOut = join(here, '.cache', 'core.cjs');
 await esbuild.build({
   stdin: {
-    contents: `export { isPartialClone, readAreas, readSizes, readSnapshot, readCommitDetails, readCompare, readMe, readNewSince, readRemotes, readStats, readTips, readTouched, runGit } from './src/git/repoReader'; export { PullCommitReader, fetchPulls, pickGitHubRemote, pickPullsRepo } from './src/git/github'; export { AvatarResolver } from './src/git/avatars'; export { arrive, see } from './src/core/visits';`,
+    contents: `export { isPartialClone, readAreas, readFileHistory, readFiles, readStashDetails, readSizes, readSnapshot, readCommitDetails, readCompare, readMe, readNewSince, readRemotes, readStats, readTips, readTouched, runGit } from './src/git/repoReader'; export { CheckReader, PullCommitReader, fetchPulls, pickGitHubRemote, pickPullsRepo } from './src/git/github'; export { AvatarResolver } from './src/git/avatars'; export { arrive, see } from './src/core/visits';`,
     resolveDir: root,
     loader: 'ts',
   },
@@ -46,12 +46,22 @@ const core = createRequire(import.meta.url)(coreOut);
 const pullsCache = new Map();
 let avatarResolver;
 let pullCommitReader;
+let checkReader;
 
 async function readBody(req) {
   let body = '';
   for await (const chunk of req) body += chunk;
   return JSON.parse(body || '{}');
 }
+
+/** The test repository isn't on GitHub. Its commits get an answer that is always the same. */
+const pretendChecks = (hashes) =>
+  Object.fromEntries(
+    hashes.map((h) => {
+      const n = parseInt(h.slice(0, 2), 16);
+      return [h, n < 24 ? 'failed' : n < 32 ? 'running' : 'passed'];
+    }),
+  );
 
 const send = (res, code, type, body) => {
   res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store' });
@@ -137,8 +147,22 @@ createServer(async (req, res) => {
       pullsCache.set(remote.repo, { at: Date.now(), info });
       return send(res, 200, 'application/json', JSON.stringify(info));
     }
+    if (url.pathname === '/checks') {
+      const { hashes } = await readBody(req);
+      const remote = core.pickGitHubRemote(await core.readRemotes(git, repo));
+      checkReader ??= new core.CheckReader();
+      const checks = remote ? await checkReader.read(remote.repo, hashes ?? [], process.env.GITHUB_TOKEN) : pretendChecks(hashes ?? []);
+      return send(res, 200, 'application/json', JSON.stringify({ checks }));
+    }
+    if (url.pathname === '/files') return send(res, 200, 'application/json', JSON.stringify({ paths: await core.readFiles(git, repo) }));
+    if (url.pathname === '/fileHistory') {
+      const { path, from } = await readBody(req);
+      const hashes = await core.readFileHistory(git, repo, path, { includeRemotes: true, from }).catch(() => null);
+      return send(res, 200, 'application/json', JSON.stringify({ path, hashes }));
+    }
     if (url.pathname === '/details') {
-      const d = await core.readCommitDetails(git, repo, url.searchParams.get('hash'), url.searchParams.get('parent') || undefined);
+      const hash = url.searchParams.get('hash');
+      const d = url.searchParams.get('stash') ? await core.readStashDetails(git, repo, hash) : await core.readCommitDetails(git, repo, hash, url.searchParams.get('parent') || undefined);
       return send(res, 200, 'application/json', JSON.stringify(d));
     }
     send(res, 404, 'text/plain', 'Not found');

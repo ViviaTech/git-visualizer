@@ -24,6 +24,35 @@ export interface RawRef {
   hash: string;
 }
 
+/** Changes put aside with `git stash`. */
+export interface Stash {
+  hash: string;
+  /** The commit they were made on. */
+  base: string;
+  /** What the person called it. Empty when they didn't say. */
+  message: string;
+  /** Where HEAD was. Null when it wasn't on a branch. */
+  branch: string | null;
+  /** Unix seconds. */
+  time: number;
+}
+
+/** How the branch you are on compares with its copy on a remote, as of the last fetch. */
+export interface Sync {
+  /** Like "origin/main". Null when the branch was never pushed. */
+  upstream: string | null;
+  /** Where it goes, like "origin". */
+  remote: string;
+  /** Its full name over there, like "refs/heads/main". */
+  ref: string;
+  /** Commits to push and to pull. */
+  ahead: number;
+  behind: number;
+}
+
+/** What the tests on GitHub said about a commit. */
+export type Check = 'passed' | 'failed' | 'running';
+
 /** Everything read from the repository in one go. */
 export interface RepoSnapshot {
   /** Newest first, children always before parents (`git log --date-order`). */
@@ -35,6 +64,14 @@ export interface RepoSnapshot {
   headBranch: string | null;
   /** True when the log hit the commit limit, so older history is missing. */
   truncated: boolean;
+}
+
+/** The history, and what is around it. */
+export interface RepoState extends RepoSnapshot {
+  /** Newest first. */
+  stashes: Stash[];
+  /** Null without a remote, or without a branch to push. */
+  sync: Sync | null;
 }
 
 /** A commit placed on the map. */
@@ -138,6 +175,8 @@ export interface FileChange {
   /** null for binary files. */
   added: number | null;
   deleted: number | null;
+  /** The commit that has the file, when that is another one. Stashes keep new files apart. */
+  at?: string;
 }
 
 export interface CommitDetails {
@@ -150,7 +189,7 @@ export interface CommitDetails {
 /** What the extension sends: the raw history plus a little live state. */
 export interface RepoPayload {
   repoName: string;
-  snapshot: RepoSnapshot;
+  snapshot: RepoState;
   /** Files changed but not committed yet. */
   uncommitted: number;
   /** You, from git config, when set. */
@@ -197,7 +236,10 @@ export type GitAction =
   | { kind: 'createBranch'; hash: string }
   | { kind: 'createTag'; hash: string }
   | { kind: 'merge'; target: RefTarget }
-  | { kind: 'deleteBranch'; name: string };
+  | { kind: 'deleteBranch'; name: string }
+  | { kind: 'cherryPick' | 'revert'; hash: string }
+  /** `pop` also deletes it, once its changes are back. */
+  | { kind: 'stashApply' | 'stashPop' | 'stashDrop'; hash: string };
 
 export interface RefTarget {
   kind: 'branch' | 'remote' | 'tag' | 'commit';

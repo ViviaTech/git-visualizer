@@ -1,9 +1,9 @@
 /**
  * Pull requests from GitHub, for repositories whose remote is on github.com: the
- * open ones, and the commits that squashed ones had.
+ * open ones, and the commits that squashed ones had. Also what the tests there said.
  * Uses only Node (global fetch), so the dev preview can use it too.
  */
-import type { PullCommits, PullRequest, PullsInfo } from '../core/types';
+import type { Check, PullCommits, PullRequest, PullsInfo } from '../core/types';
 
 /** "owner/repo" from a GitHub remote URL, or null for other hosts. */
 export function githubRepoOf(url: string): string | null {
@@ -71,6 +71,13 @@ interface ApiCommit {
   commit: { message: string; author?: { name?: string; date?: string } | null };
 }
 
+/** When GitHub says "too many requests": the time to ask again. Null for any other answer. */
+function pauseAfter(res: Response): number | null {
+  if (res.status !== 429 && !(res.status === 403 && (res.headers.get('x-ratelimit-remaining') === '0' || res.headers.has('retry-after')))) return null;
+  const reset = Number(res.headers.get('x-ratelimit-reset')) * 1000;
+  return reset > Date.now() ? reset : Date.now() + 15 * 60 * 1000;
+}
+
 const PAGE = 100;
 
 /** Finds the commits a pull request had before it was squashed. Answers are kept, because they don't change. */
@@ -113,9 +120,9 @@ export class PullCommitReader {
     if (Date.now() < this.pausedUntil) return none('limit');
     try {
       const res = await fetch(`https://api.github.com/repos/${repo}/pulls/${n}/commits?per_page=${PAGE}`, { headers: headersFor(token) });
-      if (res.status === 429 || (res.status === 403 && (res.headers.get('x-ratelimit-remaining') === '0' || res.headers.has('retry-after')))) {
-        const reset = Number(res.headers.get('x-ratelimit-reset')) * 1000;
-        this.pausedUntil = reset > Date.now() ? reset : Date.now() + 15 * 60 * 1000;
+      const pause = pauseAfter(res);
+      if (pause) {
+        this.pausedUntil = pause;
         return none('limit');
       }
       // The number can also be an issue. A private repository looks like "not found" until you sign in.
@@ -138,5 +145,101 @@ export class PullCommitReader {
     } catch {
       return none('error');
     }
+  }
+}
+
+interface ApiRun {
+  head_sha: string;
+  workflow_id: number;
+  status: string | null;
+  conclusion: string | null;
+}
+
+const FAILED = new Set(['failure', 'timed_out', 'startup_failure']);
+const PASSED = new Set(['success', 'neutral', 'skipped']);
+
+/** One answer per commit from the runs of its workflows, which come newest first. */
+export function checksOf(runs: ApiRun[]): Map<string, Check> {
+  const seen = new Set<string>();
+  const out = new Map<string, Check>();
+  for (const r of runs) {
+    // Run again, only the last time counts.
+    const key = `${r.head_sha} ${r.workflow_id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const said: Check | null = r.status !== 'completed' ? 'running' : FAILED.has(r.conclusion ?? '') ? 'failed' : PASSED.has(r.conclusion ?? '') ? 'passed' : null;
+    const before = out.get(r.head_sha);
+    // One that failed says more than others that passed or still run.
+    if (said && before !== 'failed' && (said !== 'passed' || !before)) out.set(r.head_sha, said);
+  }
+  return out;
+}
+
+const ROLLUP: Record<string, Check> = { SUCCESS: 'passed', FAILURE: 'failed', ERROR: 'failed', PENDING: 'running', EXPECTED: 'running' };
+/** Commits in one question, when signed in. */
+const ASKED = 60;
+/** Without a sign-in there are 60 requests an hour, so the answer is kept for a while. */
+const RUNS_TTL_MS = 3 * 60 * 1000;
+
+/**
+ * Whether the tests of a commit passed. Signed in, GitHub answers for exactly these commits. If not, the
+ * last hundred runs of GitHub Actions come in one request, which covers what people look at most.
+ */
+export class CheckReader {
+  private runs = new Map<string, { at: number; checks: Map<string, Check> }>();
+  private pausedUntil = 0;
+
+  /** Commits without an answer are left out, so they can be asked about again. */
+  async read(repo: string, hashes: string[], token: string | undefined): Promise<Record<string, Check | null>> {
+    const list = [...new Set(hashes)].filter((h) => /^[0-9a-f]{40}$/.test(h));
+    if (!list.length || Date.now() < this.pausedUntil) return {};
+    try {
+      if (!token) return await this.fromRuns(repo, list);
+      const parts: string[][] = [];
+      for (let i = 0; i < list.length; i += ASKED) parts.push(list.slice(i, i + ASKED));
+      return Object.assign({}, ...(await Promise.all(parts.map((p) => this.ask(repo, p, token)))));
+    } catch {
+      return {};
+    }
+  }
+
+  /** After signing in, or when someone asks for it. */
+  resume(): void {
+    this.pausedUntil = 0;
+    this.runs.clear();
+  }
+
+  private paused(res: Response): boolean {
+    const pause = pauseAfter(res);
+    if (pause) this.pausedUntil = pause;
+    return !!pause;
+  }
+
+  private async ask(repo: string, hashes: string[], token: string): Promise<Record<string, Check | null>> {
+    const [owner, name] = repo.split('/');
+    const each = hashes.map((h, i) => `c${i}: object(oid: "${h}") { ... on Commit { statusCheckRollup { state } } }`).join(' ');
+    const query = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ${each} } }`;
+    const res = await fetch('https://api.github.com/graphql', {
+      method: 'POST',
+      headers: { ...headersFor(token), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, variables: { owner, name } }),
+    });
+    if (this.paused(res) || !res.ok) return {};
+    const found = ((await res.json()) as { data?: { repository?: Record<string, { statusCheckRollup?: { state: string } | null } | null> | null } }).data?.repository;
+    if (!found) return {};
+    // A commit that was never pushed comes back as null.
+    return Object.fromEntries(hashes.map((h, i) => [h, ROLLUP[found[`c${i}`]?.statusCheckRollup?.state ?? ''] ?? null]));
+  }
+
+  private async fromRuns(repo: string, hashes: string[]): Promise<Record<string, Check | null>> {
+    let hit = this.runs.get(repo);
+    if (!hit || Date.now() - hit.at > RUNS_TTL_MS) {
+      const res = await fetch(`https://api.github.com/repos/${repo}/actions/runs?per_page=${PAGE}`, { headers: headersFor() });
+      if (this.paused(res)) return {};
+      // A private repository looks like "not found". Asking again soon wouldn't help.
+      const list = res.ok ? ((await res.json()) as { workflow_runs?: ApiRun[] }).workflow_runs : [];
+      this.runs.set(repo, (hit = { at: Date.now(), checks: checksOf(list ?? []) }));
+    }
+    return Object.fromEntries(hashes.map((h) => [h, hit.checks.get(h) ?? null]));
   }
 }

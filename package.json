@@ -5,6 +5,10 @@
   "version": "0.4.0",
   "publisher": "viviatech",
   "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ViviaTech/git-visualizer.git"
+  },
   "private": true,
   "engines": {
     "vscode": "^1.93.0"
@@ -36,6 +40,11 @@
         "icon": "$(graph)"
       },
       {
+        "command": "gitGraphMap.fileHistory",
+        "title": "Show File History in Git Graph",
+        "category": "Git Graph"
+      },
+      {
         "command": "gitGraphMap.refresh",
         "title": "Refresh",
         "category": "Git Graph"
@@ -47,6 +56,20 @@
           "command": "gitGraphMap.open",
           "when": "scmProvider == git",
           "group": "navigation"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "gitGraphMap.fileHistory",
+          "when": "resourceScheme == file && !explorerResourceIsFolder && gitOpenRepositoryCount != 0",
+          "group": "4_timeline"
+        }
+      ],
+      "editor/title/context": [
+        {
+          "command": "gitGraphMap.fileHistory",
+          "when": "resourceScheme == file && gitOpenRepositoryCount != 0",
+          "group": "5_timeline"
         }
       ],
       "commandPalette": [
@@ -79,7 +102,7 @@
         "gitGraphMap.showPullRequests": {
           "type": "boolean",
           "default": true,
-          "description": "Show GitHub pull requests: open ones on their branches, and in the galaxy the original commits of squashed ones. This sends the repository name and pull request numbers to GitHub. Uses your GitHub sign-in in VS Code if there is one; public repositories work without it."
+          "description": "Show GitHub pull requests: open ones on their branches, and in the galaxy the original commits of squashed ones. Also shows whether the tests of a commit passed. This sends the repository name, pull request numbers and commit hashes to GitHub. Uses your GitHub sign-in in VS Code if there is one; public repositories work without it."
         },
         "gitGraphMap.showPhotos": {
           "type": "boolean",

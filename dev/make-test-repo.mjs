@@ -1,8 +1,8 @@
-// Builds dev/test-repo: a fake project with 45 branches, merges, tags and a
-// remote branch, using `git fast-import` so it takes a second, not minutes.
+// Builds dev/test-repo: a fake project with 45 branches, merges, tags, stashes and
+// a remote that is a bit ahead and a bit behind, using `git fast-import` so it takes a second, not minutes.
 // Usage: node dev/make-test-repo.mjs
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, rmSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findGit } from './findGit.mjs';
@@ -113,6 +113,27 @@ if (toDelete.length) run(['branch', '-D', ...toDelete]);
 const head = branches.filter((b) => b.open).sort((a, b) => b.tip - a.tip)[0];
 run(['symbolic-ref', 'HEAD', `refs/heads/${head.name}`]);
 run(['reset', '-q', '--hard']);
+
+// Someone else pushed a commit to the branch you are on, and two of yours aren't there yet.
+const me = ['-c', 'user.name=Ana Silva', '-c', 'user.email=ana@example.com'];
+const theirs = run(['-c', 'user.name=Rui Matos', '-c', 'user.email=rui@example.com', 'commit-tree', '-p', 'HEAD~2', '-m', 'Fix a typo', 'HEAD~2^{tree}']).trim();
+run(['remote', 'add', 'origin', 'https://git.example.com/team/app.git']);
+run(['update-ref', `refs/remotes/origin/${head.name}`, theirs]);
+for (const name of ['main', head.name]) {
+  run(['config', `branch.${name}.remote`, 'origin']);
+  run(['config', `branch.${name}.merge`, `refs/heads/${name}`]);
+}
+
+// Work that was put aside: on main, and on the branch you are on.
+const putAside = (text, args) => {
+  writeFileSync(join(root, run(['ls-files']).split('\n')[0]), text);
+  writeFileSync(join(root, 'notes.txt'), `${text}\n`);
+  run([...me, 'stash', 'push', '-q', '-u', ...args]);
+};
+run(['checkout', '-q', 'main']);
+putAside('Try a bigger header\n', ['-m', 'Try a bigger header']);
+run(['checkout', '-q', head.name]);
+putAside('Half a fix\nfor the login\n', []);
 
 const count = run(['rev-list', '--all', '--count']).trim();
 console.log(`Made ${root}: ${count} commits, ${branches.length} branches (${toDelete.length} deleted after merge), HEAD on ${head.name}`);

@@ -23,6 +23,8 @@ export interface Repository {
   readonly state: RepositoryState;
   /** Runs `git fetch`, with VS Code's own sign-in for private repositories. */
   fetch(remote?: string, ref?: string, depth?: number): Promise<void>;
+  /** `ref` may say where it goes: "main:refs/heads/main". */
+  push(remote?: string, ref?: string, setUpstream?: boolean): Promise<void>;
 }
 
 export interface API {

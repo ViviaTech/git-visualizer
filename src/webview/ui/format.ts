@@ -1,4 +1,5 @@
 /** Small text helpers for the UI. */
+import type { Check, Stash } from '../../core/types';
 
 export function relTime(unix: number): string {
   const s = Math.max(0, Date.now() / 1000 - unix);
@@ -60,3 +61,7 @@ export function avatarHue(key: string): number {
 export function plural(n: number, word: string, many = word + 's'): string {
   return `${n.toLocaleString('en')} ${n === 1 ? word : many}`;
 }
+
+export const stashName = (s: Pick<Stash, 'message'>): string => s.message || 'Unnamed stash';
+
+export const CHECK_TEXT: Record<Check, string> = { passed: 'Tests passed', failed: 'Tests failed', running: 'Tests are running' };

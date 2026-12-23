@@ -1,5 +1,6 @@
 /** Open pull requests from GitHub, matched to branches on the map. */
-import type { GraphData, PullRequest, PullsInfo } from '../../core/types';
+import type { Check, GraphData, PullRequest, PullsInfo } from '../../core/types';
+import { CheckMark } from './Check';
 import { Icon } from './icons';
 import { Popover } from './Menu';
 import { post } from './vscode';
@@ -42,12 +43,14 @@ interface Props {
   matched: Map<number, PullRequest>;
   colors: string[];
   fetching: Fetching;
+  /** What the tests said, per commit hash. */
+  checks: Map<string, Check | null>;
   onGo(chain: number): void;
   onGoToCommit(commit: number): void;
   onClose(): void;
 }
 
-export function PullsPopover({ data, pulls, matched, colors, fetching, onGo, onGoToCommit, onClose }: Props) {
+export function PullsPopover({ data, pulls, matched, colors, fetching, checks, onGo, onGoToCommit, onClose }: Props) {
   const chainOf = new Map<number, number>();
   matched.forEach((pr, chain) => !chainOf.has(pr.number) && chainOf.set(pr.number, chain));
   const open = (url: string) => post({ type: 'openUrl', url });
@@ -84,6 +87,7 @@ export function PullsPopover({ data, pulls, matched, colors, fetching, onGo, onG
             const coming = fetching.branch === pr.branch;
             const absent = here ? undefined : fetching.absent.get(pr.branch);
             const color = here ? colors[chain ?? data.commits[tip].chain] : undefined;
+            const check = here && checks.get(data.commits[chain === undefined ? tip : data.chains[chain].tip].hash);
             const go = () => {
               if (!here) return fetching.start(pr.branch);
               if (chain !== undefined) onGo(chain);
@@ -109,6 +113,7 @@ export function PullsPopover({ data, pulls, matched, colors, fetching, onGo, onG
                       <span>{absent ?? `${pr.branch} · ${pr.author}`}</span>
                     </span>
                   </span>
+                  {check && <CheckMark check={check} />}
                   {!here && !absent && (
                     <span class="pr-fetch">
                       {coming ? <span class="spinner small" /> : <Icon name="arrowDown" size={12} />}

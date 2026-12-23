@@ -1,7 +1,7 @@
 /**
  * Pure parsers for git's machine-readable output. No I/O here, so it is easy to test.
  */
-import type { FileChange, RawCommit, RawRef, RefKind } from './types';
+import type { FileChange, RawCommit, RawRef, RefKind, Stash } from './types';
 
 const FIELD = '\x1f';
 const RECORD = '\x1e';
@@ -57,6 +57,27 @@ export function parseRefs(out: string): RawRef[] {
     refs.push({ name, kind, hash: peeled || obj });
   }
   return refs;
+}
+
+/** `--format` for `git stash list` that matches `parseStashes`. */
+export const STASH_FORMAT = ['%H', '%P', '%ct', '%gs'].join('%x1f') + '%x1e';
+
+export function parseStashes(out: string): Stash[] {
+  const stashes: Stash[] = [];
+  for (const rec of out.split(RECORD)) {
+    const [hash, parents, time, ...said] = rec.trim().split(FIELD);
+    if (!hash || !parents) continue;
+    // "On main: what you typed", or "WIP on main: 1a2b3c4 The last commit" when you typed nothing.
+    const [, wip, branch, message] = /^(WIP on|On) (.+?): (.*)$/s.exec(said.join(FIELD)) ?? [, , , said.join(FIELD)];
+    stashes.push({
+      hash,
+      base: parents.split(' ')[0],
+      message: wip === 'WIP on' ? '' : (message ?? '').trim(),
+      branch: !branch || branch === '(no branch)' ? null : branch,
+      time: Number(time) || 0,
+    });
+  }
+  return stashes;
 }
 
 /**

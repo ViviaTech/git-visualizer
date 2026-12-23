@@ -1,8 +1,9 @@
 /** The panel on the right that shows one branch: how far it is, who works on it, what it changed, and what else touches that. */
 import { useMemo } from 'preact/hooks';
 import type { Overlap } from '../../core/overlap';
-import type { CompareResult, PullRequest } from '../../core/types';
+import type { Check, CompareResult, PullRequest } from '../../core/types';
 import type { Model } from '../map/model';
+import { CheckChip } from './Check';
 import { FileList } from './Details';
 import { fullDate, plural, relTime, shortTime } from './format';
 import { Icon } from './icons';
@@ -29,6 +30,12 @@ interface Props {
   onClose(): void;
   onGoTo(commit: number): void;
   onFocus(chain: number): void;
+  /** What the tests said about its newest commit. */
+  check?: Check | null;
+  /** "owner/repo" on GitHub. */
+  repo?: string;
+  /** Show every commit that changed a file. */
+  onHistory(path: string, from?: string): void;
 }
 
 /** Commits listed before a button for the rest of them. */
@@ -36,7 +43,7 @@ const LISTED = 12;
 /** Files named under another branch. */
 const NAMED = 3;
 
-export function Branch({ model, index, pull, fresh, range, result, error, onRetry, overlaps, avatars, actions, onClose, onGoTo, onFocus }: Props) {
+export function Branch({ model, index, pull, fresh, range, result, error, onRetry, overlaps, avatars, actions, onClose, onGoTo, onFocus, check, repo, onHistory }: Props) {
   const { data, states, ends, colors } = model;
   const ch = data.chains[index];
   const state = states[index];
@@ -90,7 +97,7 @@ export function Branch({ model, index, pull, fresh, range, result, error, onRetr
           </div>
         </div>
 
-        {(ch.isHead || pull || fresh > 0) && (
+        {(ch.isHead || pull || fresh > 0 || check) && (
           <div class="d-chips">
             {ch.isHead && <span class="chip here">HEAD, you are here</span>}
             {pull && (
@@ -98,6 +105,7 @@ export function Branch({ model, index, pull, fresh, range, result, error, onRetr
                 <Icon name="pr" size={12} />#{pull.number}
               </button>
             )}
+            {check && <CheckChip check={check} repo={repo} hash={data.commits[ch.tip].hash} />}
             {fresh > 0 && <span class="chip">{plural(fresh, 'new commit')}</span>}
           </div>
         )}
@@ -204,7 +212,7 @@ export function Branch({ model, index, pull, fresh, range, result, error, onRetr
                 </span>
               )}
             </div>
-            <FileList files={files} error={error} onRetry={onRetry} onOpen={(f) => post({ type: 'openDiff', hash: range.to, firstParent: range.from, path: f.path, oldPath: f.oldPath })} />
+            <FileList files={files} error={error} onRetry={onRetry} onOpen={(f) => post({ type: 'openDiff', hash: range.to, firstParent: range.from, path: f.path, oldPath: f.oldPath })} onHistory={(f) => onHistory(f.path, range.to)} />
           </>
         )}
       </div>

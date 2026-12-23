@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { branchNameFromMergeSubject, parseLog, parseNumstatZ, parseRefs } from '../src/core/parse';
+import { branchNameFromMergeSubject, parseLog, parseNumstatZ, parseRefs, parseStashes } from '../src/core/parse';
 
 const F = '\x1f';
 const R = '\x1e';
@@ -62,5 +62,21 @@ describe('branchNameFromMergeSubject', () => {
     ['Fix typo', null],
   ])('%s', (subject, expected) => {
     expect(branchNameFromMergeSubject(subject)).toBe(expected);
+  });
+});
+
+describe('parseStashes', () => {
+  it('reads what you typed, and where you were', () => {
+    const out = [
+      ['s1', 'b1 i1', '50', 'On feat/x: Try: a bigger header'],
+      ['s2', 'b2 i2 u2', '40', 'WIP on main: 1a2b3c4 The last commit'],
+      ['s3', 'b3 i3', '30', 'On (no branch): Loose'],
+    ].map((r) => r.join(F) + R).join('\n');
+    expect(parseStashes(out)).toEqual([
+      { hash: 's1', base: 'b1', message: 'Try: a bigger header', branch: 'feat/x', time: 50 },
+      { hash: 's2', base: 'b2', message: '', branch: 'main', time: 40 },
+      { hash: 's3', base: 'b3', message: 'Loose', branch: null, time: 30 },
+    ]);
+    expect(parseStashes('')).toEqual([]);
   });
 });

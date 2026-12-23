@@ -3,14 +3,18 @@
  * them, so every row on screen is also an invisible option of a real listbox,
  * lying exactly on top of what is drawn.
  */
-import type { GraphData } from '../../core/types';
-import { fullDate, plural } from '../ui/format';
+import type { Check, GraphData } from '../../core/types';
+import { CHECK_TEXT, fullDate, plural } from '../ui/format';
 
 interface About {
   /** It arrived since your last visit. */
   fresh?: boolean;
   stats: [number, number] | undefined;
   pull: number | undefined;
+  /** What the tests said. */
+  check?: Check | null;
+  /** How many stashes were made here. */
+  stashes?: number;
 }
 
 /** Everything a row shows, in words. The message comes first, because that's what you listen for. */
@@ -28,6 +32,8 @@ export function describeCommit(d: GraphData, i: number, about: About): string {
   const branches = others.filter((r) => r.kind !== 'tag').map((r) => r.name);
   if (branches.length) parts.push(`Also ${branches.join(', ')}`);
   if (tags.length) parts.push(`${tags.length === 1 ? 'Tag' : 'Tags'} ${tags.join(', ')}`);
+  if (about.stashes) parts.push(plural(about.stashes, 'stash', 'stashes'));
+  if (about.check) parts.push(CHECK_TEXT[about.check]);
   if (about.stats) parts.push(`${plural(about.stats[0], 'line')} added, ${about.stats[1].toLocaleString('en')} deleted`);
   return parts.join('. ');
 }
@@ -44,7 +50,7 @@ export class ListRows {
   private options = new Map<number, HTMLElement>();
 
   constructor(
-    private rowHeight: number,
+    private rowHeight: () => number,
     /** Where a row starts, from the top of the list. */
     private topOf: (row: number) => number,
     onPick: (row: number) => void,
@@ -86,11 +92,11 @@ export class ListRows {
         el.id = `list-row-${r.row}`;
         el.setAttribute('role', 'option');
         el.dataset.row = String(r.row);
-        el.style.height = `${this.rowHeight}px`;
         this.options.set(r.row, el);
         this.el.insertBefore(el, before);
       } else before = el.nextElementSibling;
       el.style.top = `${this.topOf(r.row)}px`;
+      el.style.height = `${this.rowHeight()}px`;
       if (el.textContent !== r.text) el.textContent = r.text;
       el.setAttribute('aria-posinset', String(r.row + 1));
       el.setAttribute('aria-setsize', String(total));

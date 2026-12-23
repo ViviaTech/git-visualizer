@@ -242,6 +242,16 @@ describe('rows on the map', () => {
     expect(less.y[first]).toBeNaN();
   });
 
+  it('gives branches more or less room, in the same order', () => {
+    const g = busy(200);
+    const { states, axis, ends } = place(g);
+    const rows = (roomy: number) => branchRows(g, states, axis, ends, new Set(), roomy);
+    const [tight, normal, wide] = [rows(0.86), rows(1), rows(1.35)];
+    expect(tight.height).toBeLessThan(normal.height);
+    expect(wide.height).toBeGreaterThan(normal.height);
+    expect(wide.named).toEqual(tight.named);
+  });
+
   it('manages without commits, and gives people a row in the order they come', () => {
     expect(place(graph([], {}))).toMatchObject({ named: [], quietAt: -1 });
     const { y, rowH } = peopleRows(3);

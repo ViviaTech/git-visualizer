@@ -17,9 +17,11 @@ interface Props {
   onRetry(): void;
   onClose(): void;
   onGoTo(commit: number): void;
+  /** Show every commit that changed a file. */
+  onHistory(path: string, from?: string): void;
 }
 
-export function Compare({ data, colors, older, newer, result, error, onRetry, onClose, onGoTo }: Props) {
+export function Compare({ data, colors, older, newer, result, error, onRetry, onClose, onGoTo, onHistory }: Props) {
   const a = data.commits[older];
   const b = data.commits[newer];
   const files = result?.files;
@@ -71,7 +73,7 @@ export function Compare({ data, colors, older, newer, result, error, onRetry, on
             </span>
           )}
         </div>
-        <FileList files={files} error={error} onRetry={onRetry} onOpen={(f) => post({ type: 'openDiff', hash: b.hash, firstParent: a.hash, path: f.path, oldPath: f.oldPath })} />
+        <FileList files={files} error={error} onRetry={onRetry} onOpen={(f) => post({ type: 'openDiff', hash: b.hash, firstParent: a.hash, path: f.path, oldPath: f.oldPath })} onHistory={(f) => onHistory(f.path, b.hash)} />
         <button class="btn secondary block" onClick={() => post({ type: 'copy', text: `${a.hash.slice(0, 7)}..${b.hash.slice(0, 7)}`, label: 'range' })}>
           <Icon name="copy" size={14} /> Copy range {a.hash.slice(0, 7)}..{b.hash.slice(0, 7)}
         </button>

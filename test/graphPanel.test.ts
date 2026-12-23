@@ -63,7 +63,7 @@ vi.mock('vscode', () => {
 });
 const git = vi.hoisted(() => ({ head: 'aaaaaaa', loads: 0, fail: false }));
 vi.mock('../src/git/repoReader', async (original) => {
-  const refs = () => ({ head: git.head, headBranch: 'main', refs: [{ name: 'main', kind: 'branch', hash: git.head }] });
+  const refs = () => ({ head: git.head, headBranch: 'main', refs: [{ name: 'main', kind: 'branch', hash: git.head }], stashes: [], sync: null });
   return {
     ...(await original<object>()),
     readRefs: () => Promise.resolve(refs()),
@@ -86,7 +86,7 @@ const memento = () => {
 let context: { extensionUri: string; globalState: ReturnType<typeof memento>; workspaceState: ReturnType<typeof memento> };
 let repoChanged = () => {};
 let fetchBranch = (_remote: string, _ref: string): Promise<void> => Promise.resolve();
-const open = (path = '/repo') => {
+const open = (path = '/repo', file?: string) => {
   const list: unknown[] = [];
   const state = {
     indexChanges: list,
@@ -97,7 +97,7 @@ const open = (path = '/repo') => {
       return { dispose() {} };
     },
   };
-  GraphPanel.show(context as never, { git: { path: 'git' } } as never, { rootUri: { fsPath: path, toString: () => path }, state, fetch: (remote: string, ref: string) => fetchBranch(remote, ref) } as never);
+  GraphPanel.show(context as never, { git: { path: 'git' } } as never, { rootUri: { fsPath: path, toString: () => path }, state, fetch: (remote: string, ref: string) => fetchBranch(remote, ref) } as never, file);
 };
 const send = (m: WebviewMessage) => fake.toHost(m);
 const settle = () => vi.advanceTimersByTimeAsync(700);
@@ -138,11 +138,11 @@ describe('GraphPanel', () => {
     const prefs = { ...DEFAULT_PREFS, view: 'galaxy' as const };
     open();
     send({ type: 'savePrefs', prefs });
-    send({ type: 'saveRepoSettings', root: '/repo', settings: { hidden: ['a "b" <c> & d'], author: null } });
+    send({ type: 'saveRepoSettings', root: '/repo', settings: { hidden: ['a "b" <c> & d'], colors: { 'feat/x': 'red' }, author: null } });
     await settle();
     fake.closePanel();
     open();
-    expect(savedInPage()).toEqual({ root: '/repo', prefs, repo: { hidden: ['a "b" <c> & d'], author: null } });
+    expect(savedInPage()).toEqual({ root: '/repo', prefs, repo: { hidden: ['a "b" <c> & d'], colors: { 'feat/x': 'red' }, author: null } });
     // The same tab, now with another repository.
     open('/other');
     expect(got('repoSettings').at(-1)).toEqual({ type: 'repoSettings', root: '/other', settings: {} });
@@ -276,6 +276,43 @@ describe('GraphPanel', () => {
     send({ type: 'markSeen' });
     await settle();
     expect(news()).toEqual([]);
+  });
+
+  it('shows the history of a file from the Explorer, also when the tab was closed', async () => {
+    open('/repo', 'src/a.ts');
+    expect(got('showFile')).toEqual([]);
+    send({ type: 'ready' });
+    await settle();
+    expect(got('showFile')).toEqual([{ type: 'showFile', path: 'src/a.ts' }]);
+    // The page has to know the history before it can go to a commit in it.
+    const order = fake.posted.map((m) => (m as HostMessage).type);
+    expect(order.indexOf('repo')).toBeLessThan(order.indexOf('showFile'));
+    open('/repo', 'src/b.ts');
+    expect(got('showFile').at(-1)!.path).toBe('src/b.ts');
+  });
+
+  it('asks GitHub about tests only when that is on', async () => {
+    open();
+    send({ type: 'ready' });
+    await settle();
+    send({ type: 'checks', hashes: ['a'.repeat(40)] });
+    await settle();
+    expect(got('checks')).toEqual([{ type: 'checks', checks: {} }]);
+    expect(fetch).not.toHaveBeenCalled();
+    fake.config.showPullRequests = true;
+    send({ type: 'checks', hashes: ['a'.repeat(40)] });
+    await settle();
+    expect(fetch).toHaveBeenCalled();
+  });
+
+  it('always says when a push or pull is over, also when it failed', async () => {
+    open();
+    send({ type: 'ready' });
+    await settle();
+    send({ type: 'sync', way: 'push' });
+    vi.useRealTimers();
+    await vi.waitFor(() => expect(got('synced')).toHaveLength(1), 10000);
+    expect(fake.errors).toHaveLength(1);
   });
 
   it('remembers visits per repository', async () => {
