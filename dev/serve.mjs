@@ -19,7 +19,7 @@ const git = findGit();
 const coreOut = join(here, '.cache', 'core.cjs');
 await esbuild.build({
   stdin: {
-    contents: `export { readSnapshot, readCommitDetails, readCompare, readMe, readRemotes, readStats, runGit } from './src/git/repoReader'; export { fetchPulls, pickGitHubRemote } from './src/git/github'; export { AvatarResolver } from './src/git/avatars';`,
+    contents: `export { isPartialClone, readAreas, readSizes, readSnapshot, readCommitDetails, readCompare, readMe, readRemotes, readStats, runGit } from './src/git/repoReader'; export { PullCommitReader, fetchPulls, pickGitHubRemote, pickPullsRepo } from './src/git/github'; export { AvatarResolver } from './src/git/avatars';`,
     resolveDir: root,
     loader: 'ts',
   },
@@ -44,6 +44,7 @@ const core = createRequire(import.meta.url)(coreOut);
 
 const pullsCache = new Map();
 let avatarResolver;
+let pullCommitReader;
 
 async function readBody(req) {
   let body = '';
@@ -79,6 +80,24 @@ createServer(async (req, res) => {
     if (url.pathname === '/stats') {
       const { hashes } = await readBody(req);
       return send(res, 200, 'application/json', JSON.stringify(await core.readStats(git, repo, hashes ?? [])));
+    }
+    if (url.pathname === '/areas') {
+      const { hashes } = await readBody(req);
+      const [areas, partial] = await Promise.all([core.readAreas(git, repo, hashes ?? []), core.isPartialClone(git, repo)]);
+      return send(res, 200, 'application/json', JSON.stringify({ areas, sizes: !partial }));
+    }
+    if (url.pathname === '/sizes') {
+      const { hashes } = await readBody(req);
+      return send(res, 200, 'application/json', JSON.stringify({ sizes: await core.readSizes(git, repo, hashes ?? []) }));
+    }
+    if (url.pathname === '/pullCommits') {
+      const { numbers } = await readBody(req);
+      pullCommitReader ??= new core.PullCommitReader();
+      const from = core.pickPullsRepo(await core.readRemotes(git, repo));
+      const pulls = from
+        ? await pullCommitReader.read(from, numbers ?? [], process.env.GITHUB_TOKEN, pullsCache.get(from)?.info.state === 'ok')
+        : Object.fromEntries((numbers ?? []).map((n) => [n, { state: 'off', commits: [] }]));
+      return send(res, 200, 'application/json', JSON.stringify({ pulls }));
     }
     if (url.pathname === '/avatars') {
       const { people } = await readBody(req);

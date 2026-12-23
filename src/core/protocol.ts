@@ -1,5 +1,6 @@
 /** Messages between the extension host and the webview. */
-import type { AvatarRequest, CommitDetails, CompareResult, GitAction, PullsInfo, RepoPayload } from './types';
+import type { Preferences, RepoSettings } from './settings';
+import type { AvatarRequest, CommitArea, CommitDetails, CompareResult, GitAction, PullCommits, PullsInfo, RepoPayload } from './types';
 
 export type HostMessage =
   | { type: 'loading' }
@@ -7,11 +8,25 @@ export type HostMessage =
   | { type: 'uncommitted'; count: number }
   | { type: 'details'; details: CommitDetails }
   | { type: 'compare'; result: CompareResult }
+  /** Reading a commit (`key` is its hash) or a comparison ("from..to") didn't work. */
+  | { type: 'failed'; key: string; message: string }
   | { type: 'pulls'; pulls: PullsInfo }
   /** Lines added and removed, per commit hash. */
   | { type: 'stats'; stats: Record<string, [number, number]> }
   /** Photo URL per person key, or null when there is none. */
   | { type: 'avatars'; urls: Record<string, string | null> }
+  /** The setting for photos changed, so ask for all of them again. */
+  | { type: 'photosChanged' }
+  /** Saved settings of the repository that is about to show. */
+  | { type: 'repoSettings'; root: string; settings: Partial<RepoSettings> }
+  /** Per commit hash. `sizes` is false when counting lines would mean downloading files. */
+  | { type: 'areas'; areas: Record<string, CommitArea>; sizes: boolean }
+  /** Changed lines per commit hash, without lock files. */
+  | { type: 'sizes'; sizes: Record<string, number> }
+  /** Per pull request number. */
+  | { type: 'pullCommits'; pulls: Record<number, PullCommits> }
+  /** You signed in to GitHub, so what it refused before may work now. */
+  | { type: 'signedIn' }
   | { type: 'error'; message: string }
   | { type: 'toast'; text: string };
 
@@ -28,4 +43,10 @@ export type WebviewMessage =
   | { type: 'signInGitHub' }
   | { type: 'action'; action: GitAction }
   | { type: 'stats'; hashes: string[] }
-  | { type: 'avatars'; people: AvatarRequest[] };
+  | { type: 'avatars'; people: AvatarRequest[] }
+  | { type: 'savePrefs'; prefs: Preferences }
+  | { type: 'saveRepoSettings'; root: string; settings: RepoSettings }
+  | { type: 'areas'; hashes: string[] }
+  | { type: 'sizes'; hashes: string[] }
+  /** The first one matters most; the others only load when you are signed in. */
+  | { type: 'pullCommits'; numbers: number[] };

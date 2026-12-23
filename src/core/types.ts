@@ -49,7 +49,8 @@ export interface GraphCommit {
   /** Index into `GraphData.chains`. */
   chain: number;
   /**
-   * Generation: one more than the newest parent. Commits in different lanes
+   * Generation: one more than the newest parent (or, for history that isn't
+   * connected to main, next to main's commits of that time). Commits in different lanes
    * can share a generation, which keeps the map compact. The map draws
    * generation `maxGen` on the left (newest) and 0 on the right (oldest).
    */
@@ -114,7 +115,7 @@ export interface GraphData {
   headBranch: string | null;
   truncated: boolean;
   maxGen: number;
-  /** For each generation, the newest commit time up to it (never goes down). Feeds the timeline. */
+  /** For each generation, main's newest commit time up to it (never goes down). Feeds the timeline. */
   genTime: number[];
   minLane: number;
   maxLane: number;
@@ -210,4 +211,34 @@ export interface AvatarRequest {
   key: string;
   email: string;
   hash: string;
+}
+
+/** What the files of a commit say about it, without looking inside them. */
+export interface CommitArea {
+  /** The folder most of its files are in, up to three levels deep. See `mainFolder`. */
+  folder: string | null;
+  files: number;
+}
+
+/** One of the commits a pull request had before it was squashed. */
+export interface PullCommit {
+  hash: string;
+  subject: string;
+  author: string;
+  time: number;
+  url: string;
+}
+
+export interface PullCommits {
+  /**
+   * ok: loaded. none: GitHub has no such pull request. signin: GitHub refused without
+   * a sign-in. limit: too many requests for now. off: turned off, or not on GitHub.
+   */
+  state: 'ok' | 'none' | 'signin' | 'limit' | 'error' | 'off';
+  /** "owner/repo", when it's on GitHub. */
+  repo?: string;
+  /** Oldest first. */
+  commits: PullCommit[];
+  /** There are more than were loaded. */
+  more?: boolean;
 }

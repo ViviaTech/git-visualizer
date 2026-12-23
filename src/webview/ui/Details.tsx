@@ -1,5 +1,6 @@
 /** The panel on the right that shows one commit: message, people, files. */
-import type { CommitDetails, FileChange, GraphData } from '../../core/types';
+import { pullTitle } from '../../core/pullStars';
+import type { CommitDetails, FileChange, GraphData, PullCommits } from '../../core/types';
 import { avatarHue, fullDate, initials, plural, relTime } from './format';
 import { Icon } from './icons';
 import { post } from './vscode';
@@ -9,14 +10,31 @@ interface Props {
   colors: string[];
   index: number;
   details: CommitDetails | undefined;
+  /** Why the details couldn't be read. */
+  error: string | undefined;
+  onRetry(): void;
   onClose(): void;
   onGoTo(commit: number): void;
   onFocus(chain: number): void;
   /** Open pull request on this commit's branch. */
   pull?: { number: number; title: string; url: string };
+  /** This commit is a whole pull request, squashed. */
+  squashed?: Squashed;
 }
 
-export function Details({ data, colors, index, details, onClose, onGoTo, onFocus, pull }: Props) {
+interface Squashed {
+  number: number;
+  /** The colour of its star. */
+  color: string | undefined;
+  /** What GitHub said. Undefined while waiting. */
+  found: PullCommits | undefined;
+  onRetry(): void;
+}
+
+/** Original commits listed before a link to the rest. */
+const LISTED = 12;
+
+export function Details({ data, colors, index, details, error, onRetry, onClose, onGoTo, onFocus, pull, squashed }: Props) {
   const c = data.commits[index];
   const ch = data.chains[c.chain];
   const refs = data.refs.filter((r) => r.commit === index && !(r.name === ch.name && ch.tip === index));
@@ -30,13 +48,13 @@ export function Details({ data, colors, index, details, onClose, onGoTo, onFocus
   return (
     <aside class="details" aria-label="Commit details">
       <header class="d-top">
-        <span class="d-kicker">{c.parents.length > 1 ? 'Merge commit' : 'Commit'}</span>
+        <span class="d-kicker">{squashed ? `Pull request #${squashed.number}` : c.parents.length > 1 ? 'Merge commit' : 'Commit'}</span>
         <button class="icon-btn" onClick={onClose} title="Close (Esc)" aria-label="Close details">
           <Icon name="close" />
         </button>
       </header>
       <div class="d-scroll">
-        <h2 class="d-title">{c.subject || '(no message)'}</h2>
+        <h2 class="d-title">{(squashed ? pullTitle(c.subject) : c.subject) || '(no message)'}</h2>
         <div class="d-person">
           <span class="avatar" style={{ background: `hsl(${hue} 55% 45% / .22)`, color: `hsl(${hue} 60% 62%)` }}>
             {initials(c.author)}
@@ -60,6 +78,11 @@ export function Details({ data, colors, index, details, onClose, onGoTo, onFocus
               <Icon name="pr" size={12} />#{pull.number}
             </button>
           )}
+          {squashed?.found?.repo && squashed.found.state !== 'none' && (
+            <button class="chip pr" title="Open on GitHub" onClick={() => post({ type: 'openUrl', url: `https://github.com/${squashed.found!.repo}/pull/${squashed.number}` })}>
+              <Icon name="external" size={12} />#{squashed.number}
+            </button>
+          )}
           {refs.map((r) => (
             <span key={r.name} class="chip ref">
               {r.kind === 'tag' && <Icon name="tag" size={12} />}
@@ -74,6 +97,8 @@ export function Details({ data, colors, index, details, onClose, onGoTo, onFocus
             <Icon name="copy" size={14} />
           </button>
         </div>
+
+        {squashed && <OriginalCommits {...squashed} />}
 
         {body && <pre class="d-body">{body}</pre>}
 
@@ -96,18 +121,85 @@ export function Details({ data, colors, index, details, onClose, onGoTo, onFocus
             </span>
           )}
         </div>
-        <FileList files={details?.files} onOpen={(f) => post({ type: 'openDiff', hash: c.hash, firstParent, path: f.path, oldPath: f.oldPath })} />
+        <FileList files={details?.files} error={error} onRetry={onRetry} onOpen={(f) => post({ type: 'openDiff', hash: c.hash, firstParent, path: f.path, oldPath: f.oldPath })} />
       </div>
     </aside>
   );
 }
 
+/** The commits a pull request had before it was squashed: the moons around its star. */
+function OriginalCommits({ number, color, found, onRetry }: Squashed) {
+  // Nothing to say when GitHub is off, or the number belongs to an issue.
+  if (found?.state === 'off' || found?.state === 'none') return null;
+  const note = (text: string, button: string, run: () => void) => (
+    <div class="d-note">
+      <p class="muted">{text}</p>
+      <button class="btn secondary" onClick={run}>
+        {button}
+      </button>
+    </div>
+  );
+  const signIn = () => post({ type: 'signInGitHub' });
+  return (
+    <section class="d-squashed">
+      <div class="d-files-head">
+        <span>{found?.state === 'ok' ? `${plural(found.commits.length, 'original commit')}${found.more ? ' or more' : ''}` : 'Original commits'}</span>
+      </div>
+      {!found && (
+        <div class="skeleton">
+          <span />
+          <span />
+        </div>
+      )}
+      {found?.state === 'signin' && note('GitHub didn’t share this pull request. If the repository is private, sign in to see its commits.', 'Sign in with GitHub', signIn)}
+      {found?.state === 'limit' && note('GitHub’s limit for this hour is used up. It’s much higher when you’re signed in.', 'Sign in with GitHub', signIn)}
+      {found?.state === 'error' && note('Couldn’t reach GitHub. Check your connection.', 'Try again', onRetry)}
+      {found?.state === 'ok' && (
+        <ul class="d-moons">
+          {found.commits.slice(0, LISTED).map((m) => (
+            <li key={m.hash}>
+              <button title={`${m.author} · ${fullDate(m.time)} · open on GitHub`} onClick={() => post({ type: 'openUrl', url: m.url })}>
+                <span class="dot" style={{ background: color }} />
+                <span>{m.subject || '(no message)'}</span>
+              </button>
+            </li>
+          ))}
+          {found.commits.length > LISTED && (
+            <li>
+              <button class="link" onClick={() => post({ type: 'openUrl', url: `https://github.com/${found.repo}/pull/${number}/commits` })}>
+                {found.commits.length - LISTED} more on GitHub
+              </button>
+            </li>
+          )}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+interface FileListProps {
+  files: FileChange[] | undefined;
+  /** Why the files couldn't be read. */
+  error: string | undefined;
+  onRetry(): void;
+  onOpen(f: FileChange): void;
+}
+
 /** Changed files with +/− bars. While `files` is undefined, shows a loading skeleton. */
-export function FileList({ files, onOpen }: { files: FileChange[] | undefined; onOpen(f: FileChange): void }) {
+export function FileList({ files, error, onRetry, onOpen }: FileListProps) {
   const maxChange = Math.max(1, ...(files ?? []).map((f) => (f.added ?? 0) + (f.deleted ?? 0)));
   return (
     <>
-      {!files && (
+      {!files && error !== undefined && (
+        <div class="d-note" role="alert">
+          <p>Couldn’t read the changes.</p>
+          <p class="muted small">{error}</p>
+          <button class="btn secondary" onClick={onRetry}>
+            Try again
+          </button>
+        </div>
+      )}
+      {!files && error === undefined && (
         <div class="skeleton">
           <span />
           <span />

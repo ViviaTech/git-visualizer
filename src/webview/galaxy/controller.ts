@@ -4,7 +4,8 @@
  */
 import { MathUtils, Vector3 } from 'three';
 import { STEP, buildGalaxy, type Galaxy } from '../../core/galaxy';
-import type { GraphData } from '../../core/types';
+import { pullTitle } from '../../core/pullStars';
+import type { GraphData, PullCommit } from '../../core/types';
 import { bestViewpoint } from '../../core/viewpoint';
 import type { MapCallbacks, MapState } from '../map/controller';
 import type { LabelHit, Rect } from '../map/render';
@@ -13,9 +14,27 @@ import { relTime } from '../ui/format';
 import { Card, GAP } from './card';
 import { ARRIVE, Flight, type Pose } from './flight';
 import { drawInk, type Projected } from './ink';
+import { reach, type MoonSystem } from './moons';
 import { GalaxyScene } from './scene';
 
+/** How main looks when its commits are squashed pull requests. */
+export interface PullLook {
+  /** Pull request number per commit, 0 for none. */
+  numbers: Int32Array;
+  /** Size of the star (world units) and its colour, per commit. */
+  size: Float32Array;
+  color: string[];
+  /** 1 for the commits that stay bright when one group is picked, or null. */
+  shining: Uint8Array | null;
+  /** The biggest pull requests first. */
+  biggest: number[];
+  /** The colour of most pull requests around a generation, for the clouds. */
+  cloud(gen: number): string | null;
+}
+
 export interface GalaxyCallbacks extends MapCallbacks {
+  /** A moon was clicked: open that commit on GitHub. */
+  onOpenUrl(url: string): void;
   /** False while a menu or dialog is open, so flying keys do nothing. */
   canFly(): boolean;
   /** The person moved for the first time, so the controls hint can go. */
@@ -35,6 +54,9 @@ const FLY_KEYS: Record<string, [ahead: number, side: number, rise: number]> = {
 };
 /** Time between frames when only stars twinkle. */
 const IDLE_MS = 33;
+/** Moons show around this many stars at most, up to this distance from the camera. */
+const MOON_STARS = 14;
+const MOON_DIST = 170;
 /** The usual height of the camera above the disc when it visits a commit, and its limits. */
 const HEIGHT = { usual: 0.9, low: 0.7, high: 1.15 };
 
@@ -47,6 +69,12 @@ export class GalaxyController {
   private flight = new Flight();
   private data: GraphData | null = null;
   private galaxy: Galaxy | null = null;
+  private pulls: PullLook | null = null;
+  private pullCommits = new Map<number, PullCommit[]>();
+  /** The stars that have moons now, to see when that changes. */
+  private moonKey = '';
+  /** A panel over the view that labels keep away from. */
+  legend: HTMLElement | null = null;
   private colors: string[] = [];
   private at: Projected = { x: new Float32Array(0), y: new Float32Array(0), depth: new Float32Array(0) };
   private W = 1;
@@ -129,24 +157,57 @@ export class GalaxyController {
 
   // --- Data and state ---------------------------------------------------------------
 
-  /** Shows a repository. Starts at `pose`, or from outside with everything in view. */
-  setGraph(data: GraphData, pose: Pose | null): void {
+  /**
+   * Shows a repository. Starts at `pose`, or from outside with everything in view.
+   * With 'stay', the camera carries on as if nothing happened, even in the middle of a trip.
+   * `pulls`: main is made of pull requests; `setPulls` follows with how they look.
+   */
+  setGraph(data: GraphData, pose: Pose | 'stay' | null, pulls: boolean): void {
+    const held = pose === 'stay' && this.anchor && this.data ? { ...this.anchor, hash: this.data.commits[this.anchor.index].hash } : null;
     this.data = data;
-    this.galaxy = buildGalaxy(data);
+    this.pulls = null;
+    this.moonKey = '';
+    this.galaxy = buildGalaxy(data, pulls);
     // Space is always dark, whatever the VS Code theme.
     this.colors = data.chains.map((c) => branchColor(c.name, c.isMain, true));
     const n = data.commits.length;
     this.at = { x: new Float32Array(n), y: new Float32Array(n), depth: new Float32Array(n) };
     this.hover = -1;
     this.hoverChain = -1;
-    this.scene.build(data, this.galaxy, this.colors);
-    this.flight.stop();
-    this.anchor = null;
+    this.scene.build(data, this.galaxy, this.colors, pulls);
     this.setLimits();
-    this.flight.set(pose ?? this.wholeView());
-    this.flight.position(this.lastEye);
+    const index = held ? data.commits.findIndex((c) => c.hash === held.hash) : -1;
+    this.anchor = held && index >= 0 ? { index, held: held.held, x: held.x, y: held.y } : null;
+    if (pose !== 'stay') {
+      this.flight.stop();
+      this.flight.set(pose ?? this.wholeView());
+      this.flight.position(this.lastEye);
+    }
     this.applyGlow(true);
   }
+
+  /** Gives the pull requests on main their size and colour. */
+  setPulls(look: PullLook): void {
+    const d = this.data;
+    if (!d || look.size.length !== d.commits.length) return;
+    this.pulls = look;
+    this.moonKey = '';
+    this.scene.restyleStars((i) => (d.chains[d.commits[i].chain].isMain ? { size: Math.max(look.size[i], i === d.head ? 1.9 : 0), color: look.color[i] } : null));
+    this.scene.restyleClouds(look.cloud);
+    this.applyGlow();
+  }
+
+  /** The original commits of pull requests, by the index of the commit they became. */
+  setPullCommits(commits: Map<number, PullCommit[]>): void {
+    this.pullCommits = commits;
+    this.moonKey = '';
+    this.dirty = true;
+  }
+
+  private colorOf = (i: number): string => {
+    const { chain } = this.data!.commits[i];
+    return this.pulls && this.data!.chains[chain].isMain ? this.pulls.color[i] : this.colors[chain];
+  };
 
   setState(s: Partial<MapState>): void {
     this.state = { ...this.state, ...s };
@@ -186,7 +247,12 @@ export class GalaxyController {
       hole: hole < 0 ? 0 : this.baseGlow(d.commits[hole].chain) && Math.max(0.55, this.chainGlow(d.commits[hole].chain)),
       chain: this.chainGlow,
       commit: (i: number) => {
-        const g = this.chainGlow(d.commits[i].chain);
+        let g = this.chainGlow(d.commits[i].chain);
+        if (this.pulls && d.chains[d.commits[i].chain].isMain) {
+          // Commits that came without a pull request (releases, mostly) stay in the background.
+          if (!this.pulls.numbers[i] && i !== d.head) g *= 0.5;
+          if (this.pulls.shining && !this.pulls.shining[i] && i !== this.state.selected) g = Math.min(0.1, g);
+        }
         return authorMask && !authorMask[i] ? Math.min(0.16, g) : g;
       },
       pulse: focus >= 0 ? focus : d.head >= 0 ? d.commits[d.head].chain : -1,
@@ -388,7 +454,7 @@ export class GalaxyController {
     for (let i = 0; i < d.commits.length; i++) {
       const depth = this.at.depth[i];
       if (depth <= 0 || this.state.hidden.has(d.commits[i].chain)) continue;
-      const reach = i === this.galaxy!.hole ? Math.max(12, (px / depth) * this.scene.hole!.radius) : MathUtils.clamp((px / depth) * 1.4, 9, 26);
+      const reach = i === this.galaxy!.hole ? Math.max(12, (px / depth) * this.scene.hole!.radius) : Math.max(MathUtils.clamp((px / depth) * 1.4, 9, 26), this.scene.discOnScreen(i, depth, this.H) + 3);
       const s = Math.hypot(this.at.x[i] - x, this.at.y[i] - y) / reach;
       if (s < score) {
         score = s;
@@ -396,6 +462,55 @@ export class GalaxyController {
       }
     }
     return best;
+  }
+
+  /** The moon under the mouse. */
+  private pickMoon(x: number, y: number): PullCommit | null {
+    let best: PullCommit | null = null;
+    let low = 11;
+    for (const m of this.scene.moons?.list ?? []) {
+      const p = this.toScreen(m.x, m.y, m.z);
+      const d = p ? Math.hypot(p.x - x, p.y - y) : Infinity;
+      if (d < low) {
+        low = d;
+        best = m.commit;
+      }
+    }
+    return best;
+  }
+
+  private toScreen(x: number, y: number, z: number): { x: number; y: number } | null {
+    const v = new Vector3(x, y, z).project(this.scene.camera);
+    return v.z > 1 ? null : { x: (v.x * 0.5 + 0.5) * this.W, y: (0.5 - v.y * 0.5) * this.H };
+  }
+
+  /** Shows moons around the closest stars that have them. */
+  private updateMoons(now: number): void {
+    const { moons } = this.scene;
+    if (!moons || !this.data) return;
+    const near = [...this.pullCommits.keys()]
+      .filter((i) => this.at.depth[i] > 0 && this.at.depth[i] < MOON_DIST && !this.state.hidden.has(this.data!.commits[i].chain) && this.pullCommits.get(i)!.length)
+      .sort((a, b) => this.at.depth[a] - this.at.depth[b])
+      .slice(0, MOON_STARS)
+      .sort((a, b) => a - b);
+    const key = near.join();
+    if (key === this.moonKey) return;
+    this.moonKey = key;
+    const p = this.galaxy!.positions;
+    moons.set(
+      near.map((i): MoonSystem => {
+        const v = parseInt(this.colorOf(i).slice(1), 16);
+        return {
+          index: i,
+          commits: this.pullCommits.get(i)!,
+          center: [p[i * 3], p[i * 3 + 1], p[i * 3 + 2]],
+          star: this.scene.discOf(i),
+          color: [(v >> 16) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255],
+        };
+      }),
+      now / 1000,
+    );
+    moons.update(now / 1000, this.reducedMotion ? 0 : now / 1000, !this.reducedMotion);
   }
 
   private setHover(commit: number, chain: number): void {
@@ -473,6 +588,8 @@ export class GalaxyController {
         if (!off) this.flyToChain(chain);
         return;
       }
+      const moon = this.pickMoon(p.x, p.y);
+      if (moon) return this.cb.onOpenUrl(moon.url);
       const hit = this.pick(p.x, p.y);
       // A click on nothing lets go of the branch, and so does one on another branch's commit.
       const { focus } = this.state;
@@ -543,10 +660,12 @@ export class GalaxyController {
     const work = !!this.work && this.inside(this.work, x, y);
     const chain = work ? -1 : this.labelAt(x, y);
     const back = !!this.wayBack && this.inside(this.wayBack, x, y);
-    const hit = work || back || chain >= 0 ? -1 : this.pick(x, y);
+    const moon = work || back || chain >= 0 ? null : this.pickMoon(x, y);
+    const hit = work || back || chain >= 0 || moon ? -1 : this.pick(x, y);
     this.setHover(hit, chain);
-    this.inkCanvas.style.cursor = work || back || chain >= 0 || hit >= 0 ? 'pointer' : '';
-    if (hit >= 0) this.emitHover({ kind: 'commit', index: hit, x, y });
+    this.inkCanvas.style.cursor = work || back || chain >= 0 || hit >= 0 || moon ? 'pointer' : '';
+    if (moon) this.emitHover({ kind: 'moon', commit: moon, x, y });
+    else if (hit >= 0) this.emitHover({ kind: 'commit', index: hit, x, y });
     else if (work) this.emitHover({ kind: 'work', x, y });
     else this.emitHover(null);
   }
@@ -592,16 +711,22 @@ export class GalaxyController {
     const warping = this.flight.warping || (this.boost && this.keys.size > 0);
     this.scene.render(now / 1000, this.velocity, motion, warping);
     this.project();
+    this.updateMoons(now);
     const sel = this.state.selected;
     const star = sel >= 0 && this.at.depth[sel] > 0 ? { x: this.at.x[sel], y: this.at.y[sel] } : null;
     const hole = this.holeOnScreen();
-    const card = this.card.place(star, hole && hole.index === sel ? hole.r * 1.5 : 0, this.W, this.H, this.flight.warping, Math.min(dt, 0.05));
+    const moonCount = star ? (this.pullCommits.get(sel)?.length ?? 0) : 0;
+    const wide = star && this.pulls ? (reach(this.scene.discOf(sel), moonCount) * this.scene.pixelsPerUnit(this.H)) / this.at.depth[sel] : 0;
+    const card = this.card.place(star, hole && hole.index === sel ? hole.r * 1.5 : wide * 0.8, this.W, this.H, this.flight.warping, Math.min(dt, 0.05));
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     const res = drawInk(this.ctx, {
       W: this.W,
       H: this.H,
       data: d,
       colors: this.colors,
+      colorOf: this.colorOf,
+      discOf: (i) => this.scene.discOnScreen(i, this.at.depth[i], this.H),
+      pulls: this.pulls && { title: this.titleOf, biggest: this.pulls.biggest, shining: this.pulls.shining },
       at: this.at,
       state: this.state,
       chainGlow: this.chainGlow,
@@ -618,6 +743,7 @@ export class GalaxyController {
       reserved: [
         { x: this.W - 52, y: 0, w: 52, h: 170 },
         { x: 0, y: this.H - 38, w: 300, h: 38 },
+        ...(this.legend ? [{ x: 0, y: this.legend.offsetTop - 6, w: this.legend.offsetLeft + this.legend.offsetWidth + 8, h: this.legend.offsetHeight + 12 }] : []),
         ...(card.box ? [card.box] : []),
       ],
     });
@@ -627,6 +753,12 @@ export class GalaxyController {
     this.sendStatus();
     this.dirty = fading || this.velocity.lengthSq() > 1 || card.sliding || !settled || (motion && now - this.pivotAt < 900);
   }
+
+  private titleOf = (i: number, short = false): string => {
+    const { subject } = this.data!.commits[i];
+    const n = this.pulls?.numbers[i];
+    return n ? (short ? '' : `#${n} `) + pullTitle(subject) : subject;
+  };
 
   private holeOnScreen(): { index: number; r: number } | null {
     const index = this.galaxy!.hole;

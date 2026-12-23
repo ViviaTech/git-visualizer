@@ -15,6 +15,8 @@ const LABEL_H = 20;
 /** Distances (world units) up to which finished branches and commit messages are named. */
 const NEAR_BRANCH = 260;
 const NEAR_COMMIT = 75;
+/** Pull requests named when you see the galaxy from afar. */
+const BIG_PULLS = 9;
 
 /** Where every commit is on screen. `depth` is 0 for commits behind the camera. */
 export interface Projected {
@@ -28,6 +30,11 @@ export interface InkFrame {
   H: number;
   data: GraphData;
   colors: string[];
+  /** The colour of one commit's star, and the radius of its bright disc in pixels. */
+  colorOf(i: number): string;
+  discOf(i: number): number;
+  /** Set when the commits on main are pull requests. */
+  pulls: { title(i: number, short?: boolean): string; biggest: number[]; shining: Uint8Array | null } | null;
   at: Projected;
   state: MapState;
   /** How visible each branch is right now, 0 to 1. */
@@ -128,7 +135,7 @@ export function drawInk(ctx: CanvasRenderingContext2D, f: InkFrame): InkResult {
   }
 
   /** Markers go around the black hole, not across it. */
-  const around = (i: number, r: number) => (i === f.hole?.index ? Math.max(r, f.hole.r * 1.25) : r);
+  const around = (i: number, r: number) => (i === f.hole?.index ? Math.max(r, f.hole.r * 1.25) : Math.max(r, f.discOf(i) + 6));
 
   // --- Markers ------------------------------------------------------------------
   const ring = (i: number, r: number, color: string, width: number) => {
@@ -151,7 +158,7 @@ export function drawInk(ctx: CanvasRenderingContext2D, f: InkFrame): InkResult {
     ctx.lineWidth = 1;
   };
   if (onScreen(data.head) && data.head !== state.selected) {
-    const col = colors[data.commits[data.head].chain];
+    const col = f.colorOf(data.head);
     ring(data.head, 13, col, 1.5);
     if (f.motion) {
       const t = (f.now % 2400) / 2400;
@@ -166,7 +173,7 @@ export function drawInk(ctx: CanvasRenderingContext2D, f: InkFrame): InkResult {
     const ey = Math.max(f.card.y + 18, Math.min(f.card.y + f.card.h - 18, y));
     const d = Math.hypot(ex - x, ey - y);
     if (d > 24) {
-      ctx.strokeStyle = withAlpha(colors[data.commits[state.selected].chain], 0.9);
+      ctx.strokeStyle = withAlpha(f.colorOf(state.selected), 0.9);
       ctx.beginPath();
       const gap = around(state.selected, 17) + 4;
       ctx.moveTo(x + ((ex - x) / d) * gap, y + ((ey - y) / d) * gap);
@@ -201,6 +208,8 @@ export function drawInk(ctx: CanvasRenderingContext2D, f: InkFrame): InkResult {
     if (a < 0 || f.chainGlow(i) === 0) return -1;
     if (i === state.focus || i === f.hoverChain) return 9e6;
     if (state.focus >= 0 && !ch.isHead && !ch.isMain) return -1;
+    // Every star is on main then, so its name would only hide theirs.
+    if (f.pulls && ch.isMain && a !== ch.tip) return -1;
     if (a !== ch.tip && at.depth[a] > NEAR_BRANCH / 2) return -1;
     if (ch.isHead) return 8e6;
     if (ch.isMain) return 7e6;
@@ -316,6 +325,18 @@ export function drawInk(ctx: CanvasRenderingContext2D, f: InkFrame): InkResult {
     }
   }
 
+  /** Text without a plate, readable on top of stars and lines. */
+  const write = (text: string, box: Rect, color: string, alpha: number) => {
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = 'rgba(5, 6, 13, 0.85)';
+    ctx.lineWidth = 3;
+    ctx.strokeText(text, box.x, box.y + 8);
+    ctx.lineWidth = 1;
+    ctx.fillStyle = color;
+    ctx.fillText(text, box.x, box.y + 8);
+    ctx.globalAlpha = 1;
+  };
+
   // --- Commit messages, for the closest few --------------------------------------------
   ctx.font = `400 12px ${f.font}`;
   near.sort((a, b) => (a === state.selected ? -1 : b === state.selected ? 1 : at.depth[a] - at.depth[b]));
@@ -324,18 +345,27 @@ export function drawInk(ctx: CanvasRenderingContext2D, f: InkFrame): InkResult {
     if (shown >= 9) break;
     if (labelled.has(i) || f.chainGlow(data.commits[i].chain) < 0.2) continue;
     if (state.authorMask && !state.authorMask[i]) continue;
-    const text = clip(ctx, data.commits[i].subject || '(no message)', 230);
-    const box = place(at.x[i], at.y[i], Math.ceil(ctx.measureText(text).width), 16, i === state.selected ? 20 : 12);
+    const text = clip(ctx, f.pulls?.title(i) || data.commits[i].subject || '(no message)', 230);
+    const box = place(at.x[i], at.y[i], Math.ceil(ctx.measureText(text).width), 16, Math.max(i === state.selected ? 20 : 12, f.discOf(i) + 4));
     if (!box) continue;
     shown++;
-    ctx.globalAlpha = i === state.selected ? 1 : Math.min(1, Math.max(0.55, 1.35 - at.depth[i] / NEAR_COMMIT));
-    ctx.strokeStyle = 'rgba(5, 6, 13, 0.85)';
-    ctx.lineWidth = 3;
-    ctx.strokeText(text, box.x, box.y + 8);
-    ctx.lineWidth = 1;
-    ctx.fillStyle = i === state.selected ? '#ffffff' : QUIET;
-    ctx.fillText(text, box.x, box.y + 8);
-    ctx.globalAlpha = 1;
+    if (i === state.selected) write(text, box, '#ffffff', 1);
+    else write(text, box, QUIET, Math.min(1, Math.max(0.55, 1.35 - at.depth[i] / NEAR_COMMIT)));
+  }
+
+  // --- The biggest pull requests, seen from afar -------------------------------------------
+  if (f.pulls && !near.length) {
+    let named = 0;
+    for (const i of f.pulls.biggest) {
+      if (named >= BIG_PULLS) break;
+      if (!onScreen(i) || labelled.has(i) || f.chainGlow(data.commits[i].chain) < 0.5) continue;
+      if ((state.authorMask && !state.authorMask[i]) || (f.pulls.shining && !f.pulls.shining[i])) continue;
+      const text = clip(ctx, f.pulls.title(i, true), 240);
+      const box = place(at.x[i], at.y[i], Math.ceil(ctx.measureText(text).width), 16, 10);
+      if (!box) continue;
+      named++;
+      write(text, box, TEXT, 0.85);
+    }
   }
 
   return { labels, work, wayBack: null };

@@ -3,11 +3,25 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { HostMessage, WebviewMessage } from '../core/protocol';
 import type { API, Repository } from '../git/gitApi';
-import type { PullsInfo } from '../core/types';
+import type { PullCommits, PullsInfo } from '../core/types';
 import { AVATAR_HOSTS, AvatarResolver } from '../git/avatars';
-import { fetchPulls, pickGitHubRemote } from '../git/github';
-import { firstParentOf, readCommitDetails, readCompare, readMe, readRemotes, readSnapshot, readStats } from '../git/repoReader';
+import { PullCommitReader, fetchPulls, pickGitHubRemote, pickPullsRepo } from '../git/github';
+import {
+  firstParentOf,
+  isPartialClone,
+  readAreas,
+  readCommitDetails,
+  readCompare,
+  readMe,
+  readRefs,
+  readRemotes,
+  readSizes,
+  readSnapshot,
+  readStats,
+  refKey,
+} from '../git/repoReader';
 import { runAction } from './actions';
+import { SettingsStore } from './settingsStore';
 
 const REFRESH_DELAY_MS = 600;
 /** GitHub allows 60 requests an hour without signing in, so pull requests are cached. */
@@ -15,6 +29,11 @@ const PULLS_TTL_MS = 3 * 60 * 1000;
 
 /** Photos are looked up once per VS Code session and shared by all repositories. */
 const avatars = new AvatarResolver();
+const pullCommits = new PullCommitReader();
+
+const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
+const isOn = (setting: 'showPhotos' | 'showPullRequests' | 'showRemoteBranches') =>
+  vscode.workspace.getConfiguration('gitGraphMap').get<boolean>(setting, true);
 
 export class GraphPanel {
   private static current: GraphPanel | undefined;
@@ -23,13 +42,17 @@ export class GraphPanel {
   private repoListener: vscode.Disposable | undefined;
   private refreshTimer: ReturnType<typeof setTimeout> | undefined;
   private loading = false;
-  private pending = false;
+  /** What to do once the current load is done. A full load wins over a check. */
+  private next: { keepView: boolean } | 'check' | null = null;
+  /** The branches, tags and HEAD that are on the map now. */
+  private shown: string | null = null;
   private ready = false;
   private headBranch: string | null = null;
   private pulls: { key: string; at: number; info: PullsInfo } | null = null;
-  private github: Promise<{ name: string; repo: string } | null> | null = null;
+  private remotes: Promise<{ name: string; url: string }[]> | null = null;
 
-  static show(extensionUri: vscode.Uri, api: API, repo: Repository): void {
+  static show(context: vscode.ExtensionContext, api: API, repo: Repository): void {
+    const { extensionUri } = context;
     if (GraphPanel.current) {
       GraphPanel.current.setRepository(repo);
       GraphPanel.current.panel.reveal(undefined, false);
@@ -45,7 +68,7 @@ export class GraphPanel {
         localResourceRoots: [vscode.Uri.joinPath(extensionUri, 'dist'), vscode.Uri.joinPath(extensionUri, 'media')],
       },
     );
-    GraphPanel.current = new GraphPanel(panel, extensionUri, api, repo);
+    GraphPanel.current = new GraphPanel(panel, extensionUri, new SettingsStore(context), api, repo);
   }
 
   static refresh(): void {
@@ -55,6 +78,7 @@ export class GraphPanel {
   private constructor(
     private readonly panel: vscode.WebviewPanel,
     private readonly extensionUri: vscode.Uri,
+    private readonly settings: SettingsStore,
     private readonly api: API,
     private repo: Repository,
   ) {
@@ -75,6 +99,7 @@ export class GraphPanel {
           this.pulls = null;
           this.load(true);
         }
+        if (e.affectsConfiguration('gitGraphMap.showPhotos')) this.post({ type: 'photosChanged' });
       }),
     );
   }
@@ -82,8 +107,10 @@ export class GraphPanel {
   private setRepository(repo: Repository): void {
     if (repo.rootUri.toString() === this.repo.rootUri.toString()) return;
     this.repo = repo;
-    this.github = null;
+    this.remotes = null;
+    this.shown = null;
     this.updateTitle();
+    this.postRepoSettings();
     this.watchRepository();
     this.load(false);
   }
@@ -99,8 +126,26 @@ export class GraphPanel {
       // The uncommitted count changes often and is cheap, so send it right away.
       if (this.ready) this.post({ type: 'uncommitted', count: this.uncommitted() });
       if (this.refreshTimer) clearTimeout(this.refreshTimer);
-      this.refreshTimer = setTimeout(() => this.load(true), REFRESH_DELAY_MS);
+      this.refreshTimer = setTimeout(() => void this.loadIfChanged(), REFRESH_DELAY_MS);
     });
+  }
+
+  /** VS Code reports a change after every `git status`, so first look if the history is a different one. */
+  private async loadIfChanged(): Promise<void> {
+    if (!this.ready) return;
+    if (this.loading) {
+      this.next ??= 'check';
+      return;
+    }
+    const { cwd } = this;
+    const refs = await readRefs(this.api.git.path, cwd, isOn('showRemoteBranches')).then(refKey, () => null);
+    if (cwd !== this.cwd || (refs !== null && refs === this.shown)) return;
+    await this.load(true);
+  }
+
+  private postRepoSettings(): void {
+    const { root, repo } = this.settings.load(this.cwd);
+    this.post({ type: 'repoSettings', root, settings: repo });
   }
 
   private post(msg: HostMessage): void {
@@ -124,35 +169,42 @@ export class GraphPanel {
   private async load(keepView: boolean): Promise<void> {
     if (!this.ready) return;
     if (this.loading) {
-      this.pending = true;
+      const waiting = this.next && this.next !== 'check' ? this.next.keepView : true;
+      this.next = { keepView: keepView && waiting };
       return;
     }
     this.loading = true;
+    const { cwd } = this;
     this.post({ type: 'loading' });
     try {
       const cfg = vscode.workspace.getConfiguration('gitGraphMap');
       const [snap, me] = await Promise.all([
-        readSnapshot(this.api.git.path, this.cwd, {
+        readSnapshot(this.api.git.path, cwd, {
           maxCommits: cfg.get<number>('maxCommits', 3000),
-          includeRemotes: cfg.get<boolean>('showRemoteBranches', true),
+          includeRemotes: isOn('showRemoteBranches'),
         }),
-        readMe(this.api.git.path, this.cwd),
+        readMe(this.api.git.path, cwd),
       ]);
+      // Another repository was opened meanwhile; its own load comes next.
+      if (cwd !== this.cwd) return;
+      this.shown = refKey(snap);
       this.headBranch = snap.headBranch;
       this.post({
         type: 'repo',
-        payload: { repoName: path.basename(this.cwd), snapshot: snap, uncommitted: this.uncommitted(), me },
+        payload: { repoName: path.basename(cwd), snapshot: snap, uncommitted: this.uncommitted(), me },
         keepView,
       });
       void this.loadPulls(false);
     } catch (err) {
-      this.post({ type: 'error', message: err instanceof Error ? err.message : String(err) });
+      if (cwd !== this.cwd) return;
+      this.shown = null;
+      this.post({ type: 'error', message: messageOf(err) });
     } finally {
       this.loading = false;
-      if (this.pending) {
-        this.pending = false;
-        void this.load(true);
-      }
+      const { next } = this;
+      this.next = null;
+      if (next === 'check') void this.loadIfChanged();
+      else if (next) void this.load(next.keepView);
     }
   }
 
@@ -160,11 +212,12 @@ export class GraphPanel {
     switch (m.type) {
       case 'ready':
         this.ready = true;
+        this.postRepoSettings();
         await this.load(false);
         break;
       case 'refresh':
         this.pulls = null;
-        this.github = null;
+        this.remotes = null;
         await this.load(true);
         break;
       case 'details':
@@ -172,7 +225,7 @@ export class GraphPanel {
           const details = await readCommitDetails(this.api.git.path, this.cwd, m.hash, m.firstParent);
           this.post({ type: 'details', details });
         } catch (err) {
-          this.post({ type: 'details', details: { hash: m.hash, message: '', files: [] } });
+          this.post({ type: 'failed', key: m.hash, message: messageOf(err) });
           console.error('[git-graph-map] details failed', err);
         }
         break;
@@ -180,7 +233,7 @@ export class GraphPanel {
         try {
           this.post({ type: 'compare', result: await readCompare(this.api.git.path, this.cwd, m.from, m.to) });
         } catch (err) {
-          this.post({ type: 'compare', result: { from: m.from, to: m.to, files: [] } });
+          this.post({ type: 'failed', key: `${m.from}..${m.to}`, message: messageOf(err) });
           console.error('[git-graph-map] compare failed', err);
         }
         break;
@@ -192,6 +245,8 @@ export class GraphPanel {
         try {
           await vscode.authentication.getSession('github', ['repo'], { createIfNone: true });
           this.pulls = null;
+          pullCommits.resume();
+          this.post({ type: 'signedIn' });
           await this.loadPulls(true);
         } catch {
           /* The person closed the sign-in. */
@@ -216,11 +271,41 @@ export class GraphPanel {
         }
         break;
       case 'avatars': {
+        const none = Object.fromEntries(m.people.map((p) => [p.key, null]));
+        if (!isOn('showPhotos')) {
+          this.post({ type: 'avatars', urls: none });
+          break;
+        }
         const remote = await this.githubRemote();
         const urls = await avatars.resolve(remote?.repo ?? null, m.people, await this.githubToken());
-        this.post({ type: 'avatars', urls });
+        // The setting may have changed while GitHub was answering.
+        this.post({ type: 'avatars', urls: isOn('showPhotos') ? urls : none });
         break;
       }
+      case 'savePrefs':
+        await this.settings.savePrefs(m.prefs);
+        break;
+      case 'saveRepoSettings':
+        await this.settings.saveRepo(m.root, m.settings);
+        break;
+      case 'areas':
+        try {
+          const [areas, partial] = await Promise.all([readAreas(this.api.git.path, this.cwd, m.hashes), isPartialClone(this.api.git.path, this.cwd)]);
+          this.post({ type: 'areas', areas, sizes: !partial });
+        } catch (err) {
+          console.error('[git-graph-map] folders failed', err);
+        }
+        break;
+      case 'sizes':
+        try {
+          this.post({ type: 'sizes', sizes: await readSizes(this.api.git.path, this.cwd, m.hashes) });
+        } catch (err) {
+          console.error('[git-graph-map] sizes failed', err);
+        }
+        break;
+      case 'pullCommits':
+        this.post({ type: 'pullCommits', pulls: await this.readPullCommits(m.numbers) });
+        break;
       case 'copy':
         await vscode.env.clipboard.writeText(m.text);
         this.post({ type: 'toast', text: `Copied ${m.label}` });
@@ -236,7 +321,7 @@ export class GraphPanel {
 
   /** Open pull requests for the branches on the map. Cached, because GitHub limits requests. */
   private async loadPulls(force: boolean): Promise<void> {
-    if (!vscode.workspace.getConfiguration('gitGraphMap').get<boolean>('showPullRequests', true)) {
+    if (!isOn('showPullRequests')) {
       this.post({ type: 'pulls', pulls: { state: 'none', items: [] } });
       return;
     }
@@ -255,10 +340,22 @@ export class GraphPanel {
     this.post({ type: 'pulls', pulls: info });
   }
 
-  /** The GitHub remote, if any. Read once per repository. */
-  private githubRemote(): Promise<{ name: string; repo: string } | null> {
-    this.github ??= readRemotes(this.api.git.path, this.cwd).then(pickGitHubRemote, () => null);
-    return this.github;
+  private async readPullCommits(numbers: number[]): Promise<Record<number, PullCommits>> {
+    const repo = isOn('showPullRequests') ? pickPullsRepo(await this.readRemotes()) : null;
+    if (!repo) return Object.fromEntries(numbers.map((n) => [n, { state: 'off', commits: [] }]));
+    const isPublic = this.pulls?.key === repo && this.pulls.info.state === 'ok';
+    return pullCommits.read(repo, numbers, await this.githubToken(), isPublic);
+  }
+
+  /** Read once per repository. */
+  private readRemotes(): Promise<{ name: string; url: string }[]> {
+    this.remotes ??= readRemotes(this.api.git.path, this.cwd).catch(() => []);
+    return this.remotes;
+  }
+
+  /** The GitHub remote, if any. */
+  private async githubRemote(): Promise<{ name: string; repo: string } | null> {
+    return pickGitHubRemote(await this.readRemotes());
   }
 
   /** Uses a GitHub sign-in only if VS Code already has one; never asks. */
@@ -292,6 +389,7 @@ export class GraphPanel {
     const nonce = [...Array(32)].map(() => Math.floor(Math.random() * 36).toString(36)).join('');
     const script = w.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, 'dist', 'webview.js'));
     const style = w.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, 'media', 'style.css'));
+    const saved = JSON.stringify(this.settings.load(this.cwd)).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -302,7 +400,7 @@ export class GraphPanel {
 <title>Git Graph</title>
 </head>
 <body>
-<div id="app"></div>
+<div id="app" data-settings="${saved}"></div>
 <script nonce="${nonce}" src="${script}"></script>
 </body>
 </html>`;

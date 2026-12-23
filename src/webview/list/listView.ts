@@ -107,6 +107,11 @@ export class ListView {
   private images = new Map<string, HTMLImageElement>();
   private askedStats = new Set<string>();
   private askedPeople = new Set<string>();
+
+  /** The setting for photos changed: forget who was asked about. New state must follow. */
+  askPhotosAgain(): void {
+    this.askedPeople.clear();
+  }
   private needTimer = 0;
   private dirty = true;
   private raf = 0;

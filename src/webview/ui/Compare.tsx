@@ -12,11 +12,14 @@ interface Props {
   older: number;
   newer: number;
   result: CompareResult | undefined;
+  /** Why the comparison couldn't be read. */
+  error: string | undefined;
+  onRetry(): void;
   onClose(): void;
   onGoTo(commit: number): void;
 }
 
-export function Compare({ data, colors, older, newer, result, onClose, onGoTo }: Props) {
+export function Compare({ data, colors, older, newer, result, error, onRetry, onClose, onGoTo }: Props) {
   const a = data.commits[older];
   const b = data.commits[newer];
   const files = result?.files;
@@ -68,7 +71,7 @@ export function Compare({ data, colors, older, newer, result, onClose, onGoTo }:
             </span>
           )}
         </div>
-        <FileList files={files} onOpen={(f) => post({ type: 'openDiff', hash: b.hash, firstParent: a.hash, path: f.path, oldPath: f.oldPath })} />
+        <FileList files={files} error={error} onRetry={onRetry} onOpen={(f) => post({ type: 'openDiff', hash: b.hash, firstParent: a.hash, path: f.path, oldPath: f.oldPath })} />
         <button class="btn secondary block" onClick={() => post({ type: 'copy', text: `${a.hash.slice(0, 7)}..${b.hash.slice(0, 7)}`, label: 'range' })}>
           <Icon name="copy" size={14} /> Copy range {a.hash.slice(0, 7)}..{b.hash.slice(0, 7)}
         </button>

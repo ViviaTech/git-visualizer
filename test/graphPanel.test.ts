@@ -1,0 +1,168 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { HostMessage, WebviewMessage } from '../src/core/protocol';
+import { DEFAULT_PREFS } from '../src/core/settings';
+
+/** A small stand-in for VS Code: one panel, settings in memory. */
+const fake = vi.hoisted(() => ({
+  config: {} as Record<string, unknown>,
+  posted: [] as unknown[],
+  html: '',
+  toHost: (_: unknown) => {},
+  closePanel: () => {},
+  configChanged: (_: unknown) => {},
+}));
+vi.mock('vscode', () => {
+  const nothing = { dispose() {} };
+  return {
+    ViewColumn: { Beside: 2, Active: 1 },
+    Uri: { joinPath: (...p: unknown[]) => p.join('/') },
+    commands: { executeCommand: () => Promise.resolve() },
+    authentication: { getSession: () => Promise.resolve(undefined) },
+    workspace: {
+      getConfiguration: () => ({ get: (key: string, fallback: unknown) => fake.config[key] ?? fallback }),
+      onDidChangeConfiguration: (fn: (e: unknown) => void) => {
+        fake.configChanged = fn;
+        return nothing;
+      },
+    },
+    window: {
+      createWebviewPanel: () => ({
+        webview: {
+          cspSource: 'x',
+          asWebviewUri: (u: unknown) => u,
+          postMessage: (m: unknown) => fake.posted.push(m),
+          onDidReceiveMessage: (fn: (m: unknown) => void) => {
+            fake.toHost = fn;
+            return nothing;
+          },
+          set html(h: string) {
+            fake.html = h;
+          },
+        },
+        reveal() {},
+        onDidDispose: (fn: () => void) => {
+          fake.closePanel = fn;
+          return nothing;
+        },
+      }),
+    },
+  };
+});
+const git = vi.hoisted(() => ({ head: 'aaaaaaa', loads: 0, fail: false }));
+vi.mock('../src/git/repoReader', async (original) => {
+  const refs = () => ({ head: git.head, headBranch: 'main', refs: [{ name: 'main', kind: 'branch', hash: git.head }] });
+  return {
+    ...(await original<object>()),
+    readRefs: () => Promise.resolve(refs()),
+    readSnapshot: () => Promise.resolve({ ...refs(), commits: [], truncated: false, loads: ++git.loads }),
+    readMe: () => Promise.resolve(null),
+    readRemotes: () => Promise.resolve([{ name: 'origin', url: 'https://github.com/o/r.git' }]),
+    readCommitDetails: (_: string, __: string, hash: string) => (git.fail ? Promise.reject(new Error('bad object')) : Promise.resolve({ hash, message: 'm', files: [] })),
+  };
+});
+import { GraphPanel } from '../src/vscode/graphPanel';
+
+const memento = () => {
+  const map = new Map<string, unknown>();
+  return { get: (k: string, d: unknown) => map.get(k) ?? d, update: (k: string, v: unknown) => Promise.resolve(void map.set(k, v)) };
+};
+let context: { extensionUri: string; globalState: ReturnType<typeof memento>; workspaceState: ReturnType<typeof memento> };
+let repoChanged = () => {};
+const open = (path = '/repo') => {
+  const list: unknown[] = [];
+  const state = {
+    indexChanges: list,
+    workingTreeChanges: list,
+    mergeChanges: list,
+    onDidChange: (fn: () => void) => {
+      repoChanged = fn;
+      return { dispose() {} };
+    },
+  };
+  GraphPanel.show(context as never, { git: { path: 'git' } } as never, { rootUri: { fsPath: path, toString: () => path }, state } as never);
+};
+const send = (m: WebviewMessage) => fake.toHost(m);
+const settle = () => vi.advanceTimersByTimeAsync(700);
+const got = <T extends HostMessage['type']>(type: T) => fake.posted.filter((m): m is Extract<HostMessage, { type: T }> => (m as HostMessage).type === type);
+const savedInPage = () => JSON.parse(/data-settings="([^"]*)"/.exec(fake.html)![1].replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&amp;/g, '&'));
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  fake.closePanel();
+  Object.assign(fake, { config: { showPullRequests: false }, posted: [] });
+  Object.assign(git, { head: 'aaaaaaa', loads: 0, fail: false });
+  context = { extensionUri: '/ext', globalState: memento(), workspaceState: memento() };
+  vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new Error('offline'))));
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+});
+
+describe('GraphPanel', () => {
+  it('only reads the history again when a branch or HEAD moved', async () => {
+    open();
+    send({ type: 'ready' });
+    await settle();
+    expect(git.loads).toBe(1);
+    // What happens every time you save a file.
+    for (let i = 0; i < 3; i++) {
+      repoChanged();
+      await settle();
+    }
+    expect(git.loads).toBe(1);
+    expect(got('uncommitted')).toHaveLength(3);
+    git.head = 'bbbbbbb';
+    repoChanged();
+    await settle();
+    expect(git.loads).toBe(2);
+    expect(got('repo').at(-1)).toMatchObject({ keepView: true });
+  });
+
+  it('keeps preferences everywhere and hidden branches per repository, also after closing the tab', async () => {
+    const prefs = { ...DEFAULT_PREFS, view: 'galaxy' as const };
+    open();
+    send({ type: 'savePrefs', prefs });
+    send({ type: 'saveRepoSettings', root: '/repo', settings: { hidden: ['a "b" <c> & d'], author: null } });
+    await settle();
+    fake.closePanel();
+    open();
+    expect(savedInPage()).toEqual({ root: '/repo', prefs, repo: { hidden: ['a "b" <c> & d'], author: null } });
+    // The same tab, now with another repository.
+    open('/other');
+    expect(got('repoSettings').at(-1)).toEqual({ type: 'repoSettings', root: '/other', settings: {} });
+    fake.closePanel();
+    open('/other');
+    expect(savedInPage()).toEqual({ root: '/other', prefs, repo: {} });
+  });
+
+  it('says when reading a commit failed, and answers when asked again', async () => {
+    open();
+    git.fail = true;
+    send({ type: 'details', hash: 'abcdef1' });
+    await settle();
+    expect(got('details')).toHaveLength(0);
+    expect(got('failed')).toEqual([{ type: 'failed', key: 'abcdef1', message: 'bad object' }]);
+    git.fail = false;
+    send({ type: 'details', hash: 'abcdef1' });
+    await settle();
+    expect(got('details')).toHaveLength(1);
+  });
+
+  it('sends nothing to GitHub when photos and pull requests are off', async () => {
+    const people = [{ key: 'ana', email: 'ana@example.com', hash: 'abcdef1' }];
+    fake.config = { showPhotos: false, showPullRequests: false };
+    open();
+    send({ type: 'ready' });
+    send({ type: 'avatars', people });
+    send({ type: 'pullCommits', numbers: [12] });
+    await settle();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(got('avatars')).toEqual([{ type: 'avatars', urls: { ana: null } }]);
+    expect(got('pullCommits')[0].pulls[12].state).toBe('off');
+    // Turned on, it does ask.
+    fake.config = { showPhotos: true, showPullRequests: false };
+    fake.configChanged({ affectsConfiguration: (k: string) => k === 'gitGraphMap.showPhotos' });
+    expect(got('photosChanged')).toHaveLength(1);
+    send({ type: 'avatars', people });
+    await settle();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});

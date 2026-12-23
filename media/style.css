@@ -1618,3 +1618,142 @@ canvas.map {
   top: 8px;
   right: 40px;
 }
+
+/* What pull request stars mean. */
+.legend {
+  position: absolute;
+  left: 10px;
+  bottom: 44px;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 224px;
+  max-width: calc(100% - 72px);
+  max-height: calc(100% - 64px);
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: 0 4px 14px var(--shadow);
+  font-size: 12px;
+}
+
+.legend-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.legend-head,
+.legend > .small {
+  padding: 0 4px;
+}
+
+.legend .seg button {
+  padding: 2px 8px;
+}
+
+.legend ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.legend-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 3px 4px;
+  border-radius: 4px;
+  text-align: left;
+}
+
+.legend-row:hover,
+.legend-row.on {
+  background: var(--hover);
+}
+
+.legend-row.off {
+  opacity: 0.55;
+}
+
+.legend-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.legend-count {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* On small screens the details need the room. */
+@media (max-width: 760px), (max-height: 520px) {
+  .legend ul,
+  .legend > .small {
+    display: none;
+  }
+
+  .stage:has(.legend) .fly-hint {
+    bottom: 96px;
+  }
+}
+
+/* The original commits of a pull request. */
+.d-squashed {
+  margin-bottom: 12px;
+}
+
+.d-moons {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.d-moons button {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 3px 4px;
+  border-radius: 4px;
+  font-size: 12.5px;
+  text-align: left;
+}
+
+.d-moons button:hover {
+  background: var(--hover);
+}
+
+.d-moons .dot {
+  width: 6px;
+  height: 6px;
+  transform: translateY(-1px);
+}
+
+.d-moons button > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.d-note {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 4px 0 8px;
+}
+
+.d-note p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}

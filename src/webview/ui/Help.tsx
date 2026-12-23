@@ -85,7 +85,28 @@ const GALAXY_GUIDE = (
   </ul>
 );
 
-export function Help({ galaxy, onClose }: { galaxy: boolean; onClose(): void }) {
+/** For repositories that squash pull requests, so there are no branches to follow. */
+const PULLS_GUIDE = (
+  <ul class="guide">
+    <li>
+      <strong>Each star is a pull request</strong> that became one commit on main. The dim ones in between are commits without one, like releases.
+    </li>
+    <li>
+      <strong>The bigger the star, the more lines changed.</strong> Lock files don’t count.
+    </li>
+    <li>
+      <strong>The colour is the folder it changed most</strong>, or its author. Click a name in the list on the left to see only those.
+    </li>
+    <li>
+      <strong>The moons are its original commits</strong>, from GitHub. They show up when you travel to a star. Click one to open it.
+    </li>
+    <li>
+      <strong>Time runs outwards along the spiral</strong>, from the black hole (the oldest commit) to the rim. The pulsing ring is HEAD, where you are.
+    </li>
+  </ul>
+);
+
+export function Help({ galaxy, pulls, onClose }: { galaxy: boolean; pulls: boolean; onClose(): void }) {
   return (
     <div class="modal-backdrop" onClick={onClose}>
       <div class="modal" role="dialog" aria-modal="true" aria-label="How to use Git Graph" onClick={(e) => e.stopPropagation()}>
@@ -96,7 +117,7 @@ export function Help({ galaxy, onClose }: { galaxy: boolean; onClose(): void }) 
           </button>
         </header>
         <div class="modal-body">
-          {galaxy ? GALAXY_GUIDE : MAP_GUIDE}
+          {galaxy ? (pulls ? PULLS_GUIDE : GALAXY_GUIDE) : MAP_GUIDE}
           <table class="keys">
             <tbody>
               {(galaxy ? GALAXY_KEYS : KEYS).map(([k, v]) => (

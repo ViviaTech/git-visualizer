@@ -28,6 +28,7 @@ import {
 import { hash01, type Galaxy } from '../../core/galaxy';
 import type { GraphData } from '../../core/types';
 import { BlackHole } from './blackhole';
+import { Moons } from './moons';
 
 export const SPACE = '#05060d';
 const FOV = 50;
@@ -92,6 +93,11 @@ uniform float uFade;
 uniform float uPx;
 uniform float uDpr;
 uniform float uTime;
+uniform float uMaxStar;
+uniform float uFarStar;
+uniform float uFarGlow;
+uniform float uFarWhite;
+varying float vWhite;
 varying vec3 vColor;
 varying float vGlow;
 varying float vBig;
@@ -100,10 +106,12 @@ void main() {
   float d = max(0.1, -mv.z);
   gl_Position = projectionMatrix * mv;
   float r = aSize * uPx / d;
-  float shown = clamp(r, 1.15 * uDpr, 20.0 * uDpr);
+  // From afar every star would be the same dot. Where size means something, big ones stay bigger.
+  float shown = clamp(r, (1.15 + max(0.0, aSize - 0.7) * uFarStar) * uDpr, uMaxStar * uDpr);
   gl_PointSize = shown * 8.0;
   float twinkle = 1.0 + 0.14 * sin(uTime * (0.7 + aSeed * 1.6) + aSeed * 40.0);
-  vGlow = mix(aFrom, aGlow, uFade) * step(0.01, aSize) * twinkle * clamp(0.5 + 0.5 * r / shown, 0.55, 1.0) * smoothstep(1.0, 5.0, d);
+  vGlow = mix(aFrom, aGlow, uFade) * step(0.01, aSize) * twinkle * mix(uFarGlow, 1.0, clamp(r / shown, 0.0, 1.0)) * smoothstep(1.0, 5.0, d);
+  vWhite = mix(uFarWhite, 0.72, clamp(r / shown, 0.0, 1.0));
   vBig = smoothstep(4.0 * uDpr, 14.0 * uDpr, shown);
   vColor = color;
 }`;
@@ -111,6 +119,7 @@ const STAR_FRAGMENT = /* glsl */ `
 varying vec3 vColor;
 varying float vGlow;
 varying float vBig;
+varying float vWhite;
 void main() {
   vec2 p = gl_PointCoord * 2.0 - 1.0;
   float q = length(p);
@@ -118,7 +127,7 @@ void main() {
   float core = 1.0 - smoothstep(0.10, 0.22, q);
   float halo = pow(1.0 - q, 3.0);
   float rays = (max(0.0, 1.0 - abs(p.x) * 34.0) + max(0.0, 1.0 - abs(p.y) * 34.0)) * (1.0 - q) * (1.0 - q) * vBig;
-  vec3 c = vColor * (halo * 0.7 + rays * 0.5) + mix(vColor, vec3(1.0), 0.72) * core;
+  vec3 c = vColor * (halo * 0.7 + rays * 0.5) + mix(vColor, vec3(1.0), vWhite) * core;
   gl_FragColor = vec4(c * vGlow, 1.0);
 }`;
 
@@ -128,6 +137,7 @@ attribute float aGlow;
 attribute float aFrom;
 attribute float aGen;
 uniform float uFade;
+uniform float uFarLine;
 attribute float aPulse;
 varying vec3 vColor;
 varying float vGlow;
@@ -137,7 +147,7 @@ void main() {
   vec4 mv = modelViewMatrix * vec4(position, 1.0);
   gl_Position = projectionMatrix * mv;
   vColor = color;
-  vGlow = mix(aFrom, aGlow, uFade) * smoothstep(0.5, 6.0, -mv.z);
+  vGlow = mix(aFrom, aGlow, uFade) * smoothstep(0.5, 6.0, -mv.z) * mix(1.0, uFarLine, smoothstep(250.0, 1200.0, -mv.z));
   vGen = aGen;
   vPulse = aPulse;
 }`;
@@ -247,6 +257,22 @@ void main() {
   gl_FragColor = vec4(vColor * a * vFade, 1.0);
 }`;
 
+/** Stars never get bigger than this on screen (pixels), so you can fly right up to them. */
+const MAX_STAR = 20;
+/** Pull requests may, because their size means something. */
+const MAX_PULL_STAR = 44;
+/** Brightness of stars too far away to see their real size. */
+const FAR_GLOW = 0.55;
+/** Up to this many pull requests, stars keep their full light from afar. */
+const CROWD = 4000;
+/** The bright disc of a star, as a part of its size. */
+const DISC = 0.6;
+
+const toRgb = (hex: string): number[] => {
+  const v = parseInt(hex.slice(1), 16);
+  return [(v >> 16) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255];
+};
+
 /** What each commit and branch should look like right now, from 0 (gone) to 1. */
 export interface Glow {
   commit(i: number): number;
@@ -262,7 +288,7 @@ export class GalaxyScene {
   private renderer: WebGLRenderer;
   private scene = new Scene();
   private cloud = cloudTexture();
-  private shared = { uPx: { value: 1 }, uDpr: { value: 1 }, uTime: { value: 0 }, uMotion: { value: 1 }, uStreak: { value: new Vector3() }, uWarp: { value: 0 }, uFade: { value: 1 } };
+  private shared = { uPx: { value: 1 }, uDpr: { value: 1 }, uTime: { value: 0 }, uMotion: { value: 1 }, uStreak: { value: new Vector3() }, uWarp: { value: 0 }, uFade: { value: 1 }, uMaxStar: { value: MAX_STAR }, uFarStar: { value: 0 }, uFarGlow: { value: FAR_GLOW }, uFarWhite: { value: 0.72 }, uFarLine: { value: 1 } };
   private stars: BufferGeometry | null = null;
   private routes: BufferGeometry | null = null;
   /** For each route vertex: its strength, the branch it belongs to and the one it touches. */
@@ -270,6 +296,9 @@ export class GalaxyScene {
   private routeChain = new Int32Array(0);
   private routeOther = new Int32Array(0);
   private streaks: LineSegments | null = null;
+  private clouds: { quad: InstancedBufferGeometry; gen: number[]; scale: number[] } | null = null;
+  private size = new Float32Array(0);
+  moons: Moons | null = null;
   hole: BlackHole | null = null;
 
   /** Throws when WebGL is not available. */
@@ -316,18 +345,66 @@ export class GalaxyScene {
     return o;
   }
 
-  build(data: GraphData, galaxy: Galaxy, colors: string[]): void {
+  /** `pulls`: the stars of main are pull requests, so its line steps back. */
+  build(data: GraphData, galaxy: Galaxy, colors: string[], pulls: boolean): void {
     this.clear();
-    const rgb = colors.map((c) => {
-      const v = parseInt(c.slice(1), 16);
-      return [(v >> 16) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255];
-    });
+    const rgb = colors.map(toRgb);
+    this.shared.uMaxStar.value = pulls ? MAX_PULL_STAR : MAX_STAR;
+    // Tens of thousands of stars add up to a white disc, so the more there are, the dimmer from afar.
+    const crowd = pulls ? Math.min(1, CROWD / Math.max(1, data.commits.length)) : 1;
+    this.shared.uFarStar.value = pulls ? 0.95 * crowd ** 0.4 : 0;
+    this.shared.uFarGlow.value = FAR_GLOW * crowd ** 0.95;
+    this.shared.uFarLine.value = crowd ** 0.7;
+    // Their colour says something, so it shows more than on other stars.
+    this.shared.uFarWhite.value = pulls ? 0.35 * crowd : 0.72;
     this.camera.far = Math.max(4000, galaxy.radius * 14);
     this.camera.updateProjectionMatrix();
     this.addScenery(data, galaxy, rgb);
     this.shared.uFade.value = 1;
-    this.addRoutes(data, galaxy, rgb);
+    this.addRoutes(data, galaxy, rgb, pulls ? 0.2 : 0.95);
     this.addStars(data, galaxy, rgb);
+    this.moons = new Moons(additive(this.shared, STAR_VERTEX, STAR_FRAGMENT));
+    this.add(this.moons.orbits);
+    this.add(this.moons.points);
+  }
+
+  /** Gives single stars their own size (world units) and colour. */
+  restyleStars(style: (i: number) => { size: number; color: string } | null): void {
+    if (!this.stars) return;
+    const size = this.stars.getAttribute('aSize') as BufferAttribute;
+    const color = this.stars.getAttribute('color') as BufferAttribute;
+    for (let i = 0; i < size.count; i++) {
+      const s = style(i);
+      if (!s) continue;
+      if (size.getX(i) > 0) size.setX(i, s.size);
+      const [r, g, b] = toRgb(s.color);
+      color.setXYZ(i, r, g, b);
+    }
+    size.needsUpdate = color.needsUpdate = true;
+  }
+
+  /** Colours the clouds after what happened in their part of history. */
+  restyleClouds(colorAt: (gen: number) => string | null): void {
+    if (!this.clouds) return;
+    const { quad, gen, scale } = this.clouds;
+    const tint = quad.getAttribute('aColor') as InstancedBufferAttribute;
+    const size = quad.getAttribute('aScale') as InstancedBufferAttribute;
+    gen.forEach((g, i) => {
+      const color = colorAt(g);
+      if (!color) return;
+      const [r, gr, b] = toRgb(color);
+      tint.setXYZ(i, r * 0.25 + 0.015, gr * 0.22 + 0.018, b * 0.27 + 0.05);
+      size.setX(i, scale[i] * 3.6);
+    });
+    tint.needsUpdate = size.needsUpdate = true;
+  }
+
+  /** Radius of a star's bright disc: in world units, and in pixels at a distance. */
+  discOf(i: number): number {
+    return this.size[i] * DISC;
+  }
+  discOnScreen(i: number, depth: number, h: number): number {
+    return Math.min((this.size[i] * this.pixelsPerUnit(h)) / depth, this.shared.uMaxStar.value) * DISC;
   }
 
   private addStars(data: GraphData, galaxy: Galaxy, rgb: number[][]): void {
@@ -350,10 +427,11 @@ export class GalaxyScene {
     g.setAttribute('aGlow', new BufferAttribute(new Float32Array(n).fill(1), 1));
     g.setAttribute('aFrom', new BufferAttribute(new Float32Array(n).fill(1), 1));
     this.stars = g;
+    this.size = size;
     this.add(new Points(g, additive(this.shared, STAR_VERTEX, STAR_FRAGMENT)));
   }
 
-  private addRoutes(data: GraphData, galaxy: Galaxy, rgb: number[][]): void {
+  private addRoutes(data: GraphData, galaxy: Galaxy, rgb: number[][], main: number): void {
     const pos: number[] = [];
     const color: number[] = [];
     const gen: number[] = [];
@@ -380,7 +458,7 @@ export class GalaxyScene {
     };
     data.commits.forEach((c, i) => {
       const p = c.parents.find((x) => data.commits[x].chain === c.chain);
-      if (p !== undefined) route(p, i, c.chain, c.chain, data.chains[c.chain].isMain ? 0.95 : 0.75);
+      if (p !== undefined) route(p, i, c.chain, c.chain, data.chains[c.chain].isMain ? main : 0.75);
     });
     for (const e of data.edges) {
       const pc = data.commits[e.p].chain;
@@ -414,8 +492,10 @@ export class GalaxyScene {
     const tint = new Float32Array((count + 1) * 3);
     const scale = new Float32Array(count + 1);
     const seed = new Float32Array(count + 1);
+    const gens: number[] = [];
     for (let i = 0; i < count; i++) {
       const g = ((i + rnd()) / count) * data.maxGen;
+      gens.push(g);
       const here = active[Math.round(g)];
       const c = rgb[here[Math.floor(rnd() * here.length)]];
       center.set(galaxy.at(g, bell(rnd) * spread * 0.8, bell(rnd) * spread * 0.25), i * 3);
@@ -436,6 +516,7 @@ export class GalaxyScene {
     quad.setAttribute('aScale', new InstancedBufferAttribute(scale, 1));
     quad.setAttribute('aSeed', new InstancedBufferAttribute(seed, 1));
     quad.instanceCount = count + 1;
+    this.clouds = { quad, gen: gens, scale: [...scale] };
     this.add(new Mesh(quad, additive({ uCloud: { value: this.cloud }, uTime: this.shared.uTime }, NEBULA_VERTEX, NEBULA_FRAGMENT, false)));
     this.addSky(rnd);
     this.hole = null;
@@ -557,6 +638,7 @@ export class GalaxyScene {
     this.shared.uStreak.value.copy(velocity).multiplyScalar(speed ? Math.min(38, speed * 0.05) / speed : 0);
     if (this.streaks) this.streaks.visible = warp > 0;
     this.hole?.update(this.camera, this.shared.uPx.value / this.dpr);
+    this.moons?.update(seconds, motion ? seconds : 0, motion);
     this.renderer.render(this.scene, this.camera);
   }
 }

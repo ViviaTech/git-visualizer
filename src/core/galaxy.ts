@@ -69,7 +69,11 @@ export function strand(lane: number): { side: number; up: number } {
 
 const smooth = (t: number) => t * t * (3 - 2 * t);
 
-export function buildGalaxy(data: GraphData): Galaxy {
+/** How far stars on main stray from the arm when it has no branches next to it. */
+const SCATTER = { side: 17, up: 9 };
+
+/** `scatter`: main is all there is, so its stars spread out into a disc instead of one thin line. */
+export function buildGalaxy(data: GraphData, scatter = false): Galaxy {
   const n = data.commits.length;
   const lanes = Math.max(Math.abs(data.minLane), Math.abs(data.maxLane));
   const armWidth = strand(lanes).side;
@@ -122,6 +126,10 @@ export function buildGalaxy(data: GraphData): Galaxy {
     const wave = c.gen * 0.21 + phase[c.chain];
     side[i] = strands[c.chain].side + Math.sin(wave) * 1.4 + (hash01(c.hash, 1) - 0.5) * 2.2;
     up[i] = strands[c.chain].up + Math.cos(wave * 0.8) * 1.4 + (hash01(c.hash, 2) - 0.5) * 2.2;
+    if (scatter && data.chains[c.chain].isMain) {
+      side[i] += (hash01(c.hash, 4) - 0.5) * SCATTER.side;
+      up[i] += (hash01(c.hash, 5) - 0.5) * SCATTER.up;
+    }
     const p = place(c.gen, side[i], up[i], i === hole ? 0 : 1);
     positions.set(p, i * 3);
     radius = Math.max(radius, Math.hypot(p[0], p[1], p[2]));
@@ -132,7 +140,9 @@ export function buildGalaxy(data: GraphData): Galaxy {
     const cb = data.commits[b];
     const span = Math.abs(cb.gen - ca.gen);
     const same = ca.chain === cb.chain;
-    const steps = Math.min(64, a === hole || b === hole ? 48 : same ? Math.max(1, Math.ceil(Math.abs(angleAt(cb.gen) - angleAt(ca.gen)) / 0.08)) : 8 + Math.ceil(span / 2));
+    // Enough steps to stay round, however many turns the line makes.
+    const bends = Math.ceil(Math.abs(angleAt(cb.gen) - angleAt(ca.gen)) / 0.08);
+    const steps = Math.min(800, a === hole || b === hole ? Math.max(48, bends) : same ? Math.max(1, bends) : Math.max(8, Math.min(64, 8 + Math.ceil(span / 2)), bends));
     const out: Vec3[] = [];
     for (let k = 0; k <= steps; k++) {
       const t = k / steps;

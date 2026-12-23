@@ -153,3 +153,30 @@ describe('computeLayout', () => {
     expect(Math.sign(chainOf(near, 'z1').lane)).toBe(Math.sign(x));
   });
 });
+
+describe('history that is not connected to main', () => {
+  const spec = (n: number): [string, string][] => Array.from({ length: n }, (_, i) => [`m${String(i).padStart(3, '0')}`, i ? `m${String(i - 1).padStart(3, '0')}` : '']);
+
+  it('puts an orphan branch next to the commits of its time, and leaves the dates alone', () => {
+    // A gh-pages branch that starts after thirty commits on main.
+    const main = spec(40);
+    const g = computeLayout(snap([...main.slice(0, 30), ['d1', ''], ...main.slice(30), ['d2', 'd1']], [['main', 'm039'], ['gh-pages', 'd2']], 'm039'), 'r');
+    expect(commit(g, 'd1').gen).toBe(30);
+    expect(commit(g, 'd2').gen).toBe(40);
+    expect(commit(g, 'm010').gen).toBe(10);
+    expect(g.genTime[0]).toBe(1000);
+    expect(g.genTime[10]).toBe(1010);
+    expect(g.genTime[39]).toBe(commit(g, 'm039').time);
+  });
+
+  it('does not let one recent commit on another branch change the dates of old ones', () => {
+    const s = snap([...spec(20), ['x1', 'm002']], [['main', 'm019'], ['x', 'x1']], 'm019');
+    s.commits.find((c) => c.hash === 'x100000')!.time = 9e8;
+    expect(computeLayout(s, 'r').genTime[3]).toBe(1003);
+  });
+
+  it('keeps counting time on a branch that is ahead of main', () => {
+    const g = computeLayout(snap([...spec(3), ['x1', 'm002'], ['x2', 'x1']], [['main', 'm002'], ['x', 'x2']], 'x2', 'x'), 'r');
+    expect(g.genTime).toEqual([1000, 1001, 1002, 1003, 1004]);
+  });
+});

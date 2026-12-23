@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { computeLayout } from '../../core/layout';
 import type { HostMessage } from '../../core/protocol';
+import type { Settings } from '../../core/settings';
 import type { CommitDetails, CompareResult, GraphData, PullsInfo, RefTarget, RepoPayload } from '../../core/types';
 import { GalaxyController } from '../galaxy/controller';
 import type { Pose } from '../galaxy/flight';
@@ -14,12 +15,14 @@ import { Details } from './Details';
 import { plural, relTime } from './format';
 import { Help } from './Help';
 import { Icon } from './icons';
+import { Legend } from './Legend';
 import { ContextMenu, type MenuItem } from './Menu';
 import { PeoplePopover, people, personKey } from './People';
 import { PullsPopover, matchPulls } from './Pulls';
 import { Search } from './Search';
 import { Sidebar } from './Sidebar';
-import { loadSettings, post, saveSettings, type Settings } from './vscode';
+import { usePullStars } from './usePullStars';
+import { loadSettings, openRepoSettings, post, saveSettings } from './vscode';
 
 type Status = { kind: 'loading' } | { kind: 'ready' } | { kind: 'error'; message: string };
 const VIEWS: Settings['view'][] = ['list', 'map', 'galaxy'];
@@ -49,6 +52,8 @@ export function App() {
   const [dark, setDark] = useState(() => readTheme().dark);
   const [compare, setCompare] = useState(-1);
   const [compares, setCompares] = useState<Map<string, CompareResult>>(new Map());
+  /** Why details or a comparison couldn't be read, by commit hash or "from..to". */
+  const [failures, setFailures] = useState<Map<string, string>>(new Map());
   const [pulls, setPulls] = useState<PullsInfo | null>(null);
   const [menu, setMenu] = useState<MenuState>(null);
   const [popover, setPopover] = useState<'people' | 'pulls' | null>(null);
@@ -72,14 +77,16 @@ export function App() {
   const update = (patch: Partial<Settings>) =>
     setSettings((s) => {
       const next = { ...s, ...patch };
-      saveSettings(next);
+      saveSettings(s, next);
       return next;
     });
 
   // --- Layout is computed here, so toggles like "shorten lines" are instant ---
+  // The payload also changes with the number of uncommitted files; the history doesn't.
+  const snapshot = payload?.snapshot ?? null;
   const graph = useMemo(
     () => (payload ? computeLayout(payload.snapshot, payload.repoName, { shorten: settings.shorten }) : null),
-    [payload, settings.shorten],
+    [snapshot, settings.shorten],
   );
   const model = useMemo(() => (graph ? buildModel(graph, dark) : null), [graph, dark]);
   const hidden = useMemo(() => {
@@ -125,11 +132,16 @@ export function App() {
   }, [graph, focus, selected, compare]);
 
   const comparing = graph && selected >= 0 && compare >= 0 && compare !== selected ? ordered(graph, selected, compare) : null;
+  const ask = (key: string, message: Parameters<typeof post>[0]) => {
+    setFailures((f) => (f.has(key) ? new Map([...f].filter(([k]) => k !== key)) : f));
+    post(message);
+  };
   const compareKey = comparing && graph ? `${graph.commits[comparing[0]].hash}..${graph.commits[comparing[1]].hash}` : '';
-  useEffect(() => {
+  const askCompare = () => {
     if (!comparing || !graph || compares.has(compareKey)) return;
-    post({ type: 'compare', from: graph.commits[comparing[0]].hash, to: graph.commits[comparing[1]].hash });
-  }, [compareKey]);
+    ask(compareKey, { type: 'compare', from: graph.commits[comparing[0]].hash, to: graph.commits[comparing[1]].hash });
+  };
+  useEffect(askCompare, [compareKey]);
 
   const select = useCallback((i: number) => {
     setSelected(i);
@@ -165,14 +177,14 @@ export function App() {
     return () => c.dispose();
   }, []);
 
-  // A new model from the same payload (theme change, "shorten lines" toggle)
-  // keeps the camera where it is. Only a fresh payload may reset it.
-  const lastPayload = useRef<RepoPayload | null>(null);
+  // A new model from the same history (theme change, "shorten lines" toggle)
+  // keeps the camera where it is. Only fresh history may reset it.
+  const lastSnapshot = useRef<typeof snapshot>(null);
   useEffect(() => {
     if (!model) return;
-    const samePayload = lastPayload.current === payload;
-    lastPayload.current = payload;
-    ctrl.current?.setModel(model, keepView || samePayload);
+    const same = lastSnapshot.current === snapshot;
+    lastSnapshot.current = snapshot;
+    ctrl.current?.setModel(model, keepView || same);
   }, [model]);
 
   const mapState = () => ({
@@ -246,6 +258,7 @@ export function App() {
 
   // --- Galaxy view -------------------------------------------------------------------
   const galaxyHost = useRef<HTMLDivElement>(null);
+  const pullStars = usePullStars(graph, isGalaxy, selected, settings.starColor);
   const galaxy = useRef<GalaxyController | null>(null);
   const [galaxyError, setGalaxyError] = useState(false);
   /** The details window was dragged away from its star. */
@@ -253,7 +266,7 @@ export function App() {
   const cardRef = useRef<HTMLDivElement>(null);
   /** Where the camera was, so leaving and coming back doesn't lose your place. */
   const galaxyPose = useRef<Pose | null>(null);
-  const galaxyPayload = useRef<RepoPayload | null>(null);
+  const galaxySnapshot = useRef<typeof snapshot>(null);
   const canFly = useRef(true);
   canFly.current = !menu && !popover && !help;
   useEffect(() => {
@@ -274,6 +287,7 @@ export function App() {
         canFly: () => canFly.current,
         onMoved: () => update({ galaxyKnown: true }),
         onPark: setParked,
+        onOpenUrl: (url) => post({ type: 'openUrl', url }),
       });
     } catch (err) {
       console.error(err);
@@ -292,14 +306,25 @@ export function App() {
   useEffect(() => {
     const g = galaxy.current;
     if (!g || !graph) return;
-    // As on the map: only a fresh payload may move the camera back to the start.
-    const stay = keepView || galaxyPayload.current === payload;
-    const pose = galaxyPayload.current && stay ? (galaxyPose.current ?? g.pose()) : null;
+    // As on the map: only fresh history may move the camera back to the start.
+    const stay = !!galaxySnapshot.current && (keepView || galaxySnapshot.current === snapshot);
+    // Back from another view, the camera returns to its place. Otherwise it just carries on.
+    const pose = stay ? (galaxyPose.current ?? 'stay') : null;
     galaxyPose.current = null;
-    galaxyPayload.current = payload;
-    g.setGraph(graph, pose);
+    galaxySnapshot.current = snapshot;
+    g.setGraph(graph, pose, !!pullStars.numbers);
     g.setState(mapState());
   }, [graph, isGalaxy]);
+  // Runs after the galaxy has its graph, also when only the look changed.
+  useEffect(() => {
+    if (pullStars.look) galaxy.current?.setPulls(pullStars.look);
+  }, [pullStars.look, isGalaxy]);
+  useEffect(() => galaxy.current?.setPullCommits(pullStars.moons), [pullStars.moons, isGalaxy]);
+  const legendRef = useRef<HTMLDivElement>(null);
+  const hasLegend = isGalaxy && !galaxyError && !!pullStars.numbers;
+  useEffect(() => {
+    if (galaxy.current) galaxy.current.legend = hasLegend ? legendRef.current : null;
+  }, [hasLegend]);
   useEffect(() => {
     galaxy.current?.setState(mapState());
   }, [focus, selected, compare, hidden, settings.dimMerged, payload?.uncommitted, masks, pullNumbers]);
@@ -313,18 +338,20 @@ export function App() {
   const viewer = () => galaxy.current ?? ctrl.current;
 
   // Ask for file details when a commit is selected.
-  useEffect(() => {
+  const askDetails = () => {
     if (!graph || selected < 0) return;
     const c = graph.commits[selected];
     if (c && !details.has(c.hash)) {
-      post({ type: 'details', hash: c.hash, firstParent: c.parents.length ? graph.commits[c.parents[0]].hash : undefined });
+      ask(c.hash, { type: 'details', hash: c.hash, firstParent: c.parents.length ? graph.commits[c.parents[0]].hash : undefined });
     }
-  }, [graph, selected]);
+  };
+  useEffect(askDetails, [graph, selected]);
 
   // --- Messages from the extension ------------------------------------------------------
   useEffect(() => {
     const onMsg = (e: MessageEvent<HostMessage>) => {
       const m = e.data;
+      pullStars.onMessage(m);
       if (m.type === 'loading') setStatus((s) => (s.kind === 'error' ? { kind: 'loading' } : s));
       else if (m.type === 'repo') {
         setKeepView(m.keepView);
@@ -333,7 +360,12 @@ export function App() {
       } else if (m.type === 'uncommitted') setPayload((p) => (p ? { ...p, uncommitted: m.count } : p));
       else if (m.type === 'details') setDetails((d) => new Map(d).set(m.details.hash, m.details));
       else if (m.type === 'compare') setCompares((d) => new Map(d).set(`${m.result.from}..${m.result.to}`, m.result));
-      else if (m.type === 'pulls') setPulls(m.pulls);
+      else if (m.type === 'failed') setFailures((f) => new Map(f).set(m.key, m.message));
+      else if (m.type === 'repoSettings') setSettings((s) => ({ ...s, ...openRepoSettings(m.root, m.settings) }));
+      else if (m.type === 'photosChanged') {
+        setAvatars(new Map());
+        list.current?.askPhotosAgain();
+      } else if (m.type === 'pulls') setPulls(m.pulls);
       else if (m.type === 'stats') setStats((d) => new Map([...d, ...Object.entries(m.stats)]));
       else if (m.type === 'avatars') setAvatars((d) => new Map([...d, ...Object.entries(m.urls)]));
       else if (m.type === 'error') setStatus({ kind: 'error', message: m.message });
@@ -498,6 +530,7 @@ export function App() {
           else if (comparing) setCompare(-1);
           else if (selected >= 0) setSelected(-1);
           else if (focus >= 0) setFocus(-1);
+          else if (isGalaxy && pullStars.group !== null) pullStars.setGroup(null);
           else update({ author: null });
         },
       };
@@ -526,6 +559,8 @@ export function App() {
           older={comparing[0]}
           newer={comparing[1]}
           result={compares.get(compareKey)}
+          error={failures.get(compareKey)}
+          onRetry={askCompare}
           onClose={() => setCompare(-1)}
           onGoTo={(i) => (isList ? list.current?.scrollToCommit(i) : viewer()?.flyToCommit(i))}
         />
@@ -536,6 +571,13 @@ export function App() {
           colors={colors}
           index={selected}
           details={details.get(graph.commits[selected].hash)}
+          error={failures.get(graph.commits[selected].hash)}
+          onRetry={askDetails}
+          squashed={
+            isGalaxy && pullStars.numbers?.[selected]
+              ? { number: pullStars.numbers[selected], color: pullStars.look?.color[selected], found: pullStars.commitsOf(selected), onRetry: pullStars.retry }
+              : undefined
+          }
           pull={matched.get(graph.commits[selected].chain)}
           onClose={() => setSelected(-1)}
           onGoTo={goToCommit}
@@ -761,12 +803,13 @@ export function App() {
           <div class="fly-hint">
             <span>Drag to turn</span>
             <span>Scroll to get closer</span>
-            <span>Click a star to travel to it</span>
+            <span>{pullStars.numbers ? 'Each star is a pull request: click one to travel to it' : 'Click a star to travel to it'}</span>
             <span>
               <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> to fly
             </span>
           </div>
         )}
+        {hasLegend && <Legend pulls={pullStars} colorBy={settings.starColor} onColorBy={(starColor) => update({ starColor })} panel={legendRef} />}
         {hasCard && (
           <div class="float-card" ref={cardRef}>
             {panel}
@@ -798,7 +841,7 @@ export function App() {
         />
       )}
 
-      {help && <Help galaxy={isGalaxy} onClose={() => setHelp(false)} />}
+      {help && <Help galaxy={isGalaxy} pulls={!!pullStars.numbers} onClose={() => setHelp(false)} />}
     </div>
   );
 }
@@ -820,6 +863,9 @@ function Tooltip({ hover, graph, colors }: { hover: Hover; graph: NonNullable<Re
     color = colors[s.chain];
     title = s.kind === 'merge' ? `${name} was merged` : s.kind === 'mergeEnd' ? `Merge of ${name}` : s.kind === 'fork' ? `${name} started here` : `Start of ${name}`;
     meta = `${s.kind === 'merge' || s.kind === 'forkEnd' ? 'Continues' : 'Comes from'} ${relTime(t.time)} · click to jump there`;
+  } else if (hover.kind === 'moon') {
+    title = hover.commit.subject || '(no message)';
+    meta = `${hover.commit.author} · ${relTime(hover.commit.time)} · click to open on GitHub`;
   } else {
     title = 'Uncommitted changes';
     meta = 'Click to open Source Control';

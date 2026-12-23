@@ -79,7 +79,12 @@
         "gitGraphMap.showPullRequests": {
           "type": "boolean",
           "default": true,
-          "description": "Show open GitHub pull requests on their branches. Uses your GitHub sign-in in VS Code if there is one; public repositories work without it."
+          "description": "Show GitHub pull requests: open ones on their branches, and in the galaxy the original commits of squashed ones. This sends the repository name and pull request numbers to GitHub. Uses your GitHub sign-in in VS Code if there is one; public repositories work without it."
+        },
+        "gitGraphMap.showPhotos": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show people's GitHub photos in the list. To find them, this sends the repository name and some commit hashes to GitHub. When off, nothing is sent and initials show instead. To stop all contact with GitHub, turn off \"Show Pull Requests\" too."
         }
       }
     }

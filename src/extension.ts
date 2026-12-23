@@ -59,7 +59,7 @@ async function open(context: vscode.ExtensionContext): Promise<void> {
     }
     return;
   }
-  GraphPanel.show(context.extensionUri, a, repo);
+  GraphPanel.show(context, a, repo);
 }
 
 function createStatusBar(context: vscode.ExtensionContext): void {

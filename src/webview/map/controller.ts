@@ -3,6 +3,7 @@
  * a few methods and hears back through callbacks, so map drawing never goes
  * through React's render cycle.
  */
+import type { PullCommit } from '../../core/types';
 import { Camera, MIN_KY, type View } from './camera';
 import { MINI_H, MINI_W, Minimap } from './minimap';
 import { COL_W, LANE_H, recolor, type Model } from './model';
@@ -12,6 +13,7 @@ import { readTheme, type Theme } from './theme';
 export type Hover =
   | { kind: 'commit'; index: number; x: number; y: number }
   | { kind: 'stub'; stub: Stub; x: number; y: number }
+  | { kind: 'moon'; commit: PullCommit; x: number; y: number }
   | { kind: 'work'; x: number; y: number };
 
 /** What was right-clicked. */

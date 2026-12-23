@@ -3,6 +3,8 @@
  *
  * - Each commit gets a generation (one more than its newest parent). Commits
  *   on parallel branches share generations, so the map stays compact.
+ * - History that isn't connected to main (like a gh-pages branch, or a branch
+ *   whose start wasn't loaded) is placed next to main's commits of that time.
  * - Each chain of first-parent commits gets a lane (row). Lanes are reused
  *   once a branch is done, so 45 branches don't need 45 rows.
  * - With `shorten` on, a fork or merge line that would cross a long stretch
@@ -63,9 +65,6 @@ export function computeLayout(snap: RepoSnapshot, repoName: string, opts: Layout
     gen: 0,
   }));
   const n = commits.length;
-  for (const c of commits) {
-    for (const p of c.parents) c.gen = Math.max(c.gen, commits[p].gen + 1);
-  }
   const head = snap.head ? index.get(snap.head) ?? -1 : -1;
 
   // The first parent is what makes a chain. If it wasn't loaded (history cut
@@ -117,6 +116,20 @@ export function computeLayout(snap: RepoSnapshot, repoName: string, opts: Layout
   for (let i = n - 1; i >= 0; i--) {
     if (commits[i].chain === -1) claim(i, '', 'none', 'anon', 0);
   }
+  const mainChain = mainRef && index.has(mainRef.hash) ? commits[index.get(mainRef.hash)!].chain : chains.length ? 0 : -1;
+
+  // Generations. `commits` runs by date with parents first, so the last commit of
+  // main seen so far says how far main was when an unconnected commit was made.
+  const adrift = new Uint8Array(n);
+  let mainGen = -1;
+  commits.forEach((c, i) => {
+    for (const p of c.parents) c.gen = Math.max(c.gen, commits[p].gen + 1);
+    if (c.chain === mainChain) mainGen = c.gen;
+    else if (c.parents.every((p) => adrift[p])) {
+      adrift[i] = 1;
+      c.gen = Math.max(c.gen, mainGen + 1);
+    }
+  });
 
   // --- 2. Edges between lanes, and how far each lane must stay reserved ----
   for (const ch of chains) {
@@ -161,7 +174,6 @@ export function computeLayout(snap: RepoSnapshot, repoName: string, opts: Layout
   }
 
   // --- 3. Lanes -------------------------------------------------------------
-  const mainChain = mainRef && index.has(mainRef.hash) ? commits[index.get(mainRef.hash)!].chain : chains.length ? 0 : -1;
   const lanes = new Array<number>(chains.length).fill(0);
   // Each branch takes the free lane closest to the branches it forks from and
   // merges into, so the lines between them stay short. Ties go to the lane
@@ -227,8 +239,14 @@ export function computeLayout(snap: RepoSnapshot, repoName: string, opts: Layout
 
   let maxGen = 0;
   for (const c of commits) maxGen = Math.max(maxGen, c.gen);
+  // The timeline follows main. Other branches only count past main's newest commit.
   const genTime = new Array<number>(n ? maxGen + 1 : 0).fill(0);
-  for (const c of commits) genTime[c.gen] = Math.max(genTime[c.gen], c.time);
+  const mainCols = mainChain >= 0 ? chains[mainChain].cols : [];
+  const mainEnd = mainCols.length ? commits[mainCols[mainCols.length - 1]].gen : -1;
+  for (const c of commits) {
+    if (c.chain === mainChain || c.gen > mainEnd) genTime[c.gen] = Math.max(genTime[c.gen], c.time);
+  }
+  if (mainCols.length) genTime.fill(commits[mainCols[0]].time, 0, commits[mainCols[0]].gen);
   for (let g = 1; g < genTime.length; g++) genTime[g] = Math.max(genTime[g], genTime[g - 1]);
 
   let minLane = 0;

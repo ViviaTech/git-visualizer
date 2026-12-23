@@ -66,21 +66,30 @@
       fetch('/pulls?' + q({})).then((r) => r.json()).then((pulls) => toWebview({ type: 'pulls', pulls }));
     }
   }
-  let state;
-  try { state = JSON.parse(localStorage.getItem('gg-state') || 'null'); } catch {}
+  // Settings: one place for everybody, and one per repository, like in VS Code.
+  const root = params.get('repo') || 'default';
+  const kept = (key) => { try { return JSON.parse(localStorage.getItem(key) || '{}'); } catch { return {}; } };
+  const keep = (key, value) => { try { localStorage.setItem(key, JSON.stringify(value)); } catch {} };
+  document.getElementById('app').dataset.settings = JSON.stringify({ root, prefs: kept('gg-prefs'), repo: kept('gg-repo:' + root) });
   window.acquireVsCodeApi = () => ({
-    getState: () => state,
-    setState: (s) => { state = s; try { localStorage.setItem('gg-state', JSON.stringify(s)); } catch {} },
     postMessage: async (m) => {
+      if (m.type === 'savePrefs') keep('gg-prefs', m.prefs);
+      if (m.type === 'saveRepoSettings') keep('gg-repo:' + m.root, m.settings);
+      if (m.type === 'areas' || m.type === 'sizes' || m.type === 'pullCommits') {
+        const r = await fetch('/' + m.type + '?' + q({}), { method: 'POST', body: JSON.stringify(m) });
+        if (r.ok) toWebview({ type: m.type, ...(await r.json()) });
+      }
       if (m.type === 'ready') loadGraph(false);
       if (m.type === 'refresh') loadGraph(true);
       if (m.type === 'details') {
         const r = await fetch('/details?' + q({ hash: m.hash, parent: m.firstParent ?? '' }));
-        toWebview({ type: 'details', details: await r.json() });
+        const j = await r.json();
+        toWebview(r.ok ? { type: 'details', details: j } : { type: 'failed', key: m.hash, message: j.error });
       }
       if (m.type === 'compare') {
         const r = await fetch('/compare?' + q({ from: m.from, to: m.to }));
-        toWebview({ type: 'compare', result: await r.json() });
+        const j = await r.json();
+        toWebview(r.ok ? { type: 'compare', result: j } : { type: 'failed', key: m.from + '..' + m.to, message: j.error });
       }
       if (m.type === 'stats' || m.type === 'avatars') {
         const r = await fetch('/' + m.type + '?' + q({}), { method: 'POST', body: JSON.stringify(m) });
