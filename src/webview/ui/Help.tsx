@@ -15,44 +15,91 @@ const KEYS: [string, string][] = [
   ['+  /  −', 'Zoom'],
   ['[  /  ]', 'Squeeze / stretch time'],
   ['Arrow keys', 'Move'],
-  ['V', 'Switch between the list and the map'],
+  ['V', 'Next view: list, map, galaxy'],
   ['↑ / ↓ (list)', 'Previous / next commit'],
   ['B', 'Show or hide the branch list'],
   ['A', 'Show commits by one person'],
   ['Esc', 'Stop comparing, close panels, clear focus and filters'],
 ];
 
-export function Help({ onClose }: { onClose(): void }) {
+const GALAXY_KEYS: [string, string][] = [
+  ['Drag', 'Turn around the point you are looking at'],
+  ['Scroll in', 'Move towards the selected commit, or the one under the mouse'],
+  ['Scroll out', 'Move back, until the whole galaxy is in view'],
+  ['Right-drag or Shift + drag', 'Move sideways'],
+  ['W  A  S  D', 'Fly forward, left, back and right'],
+  ['E  /  Q', 'Fly up / down'],
+  ['Shift while flying', 'Go three times faster'],
+  ['Click a commit', 'Travel to it and show its details'],
+  ['Drag the top of the details', 'Move that window; its target button makes it follow the commit again'],
+  ['Click a branch name', 'Show only that branch; click empty space to stop'],
+  ['↑  →  /  ↓  ←', 'Travel to the next newer / older commit'],
+  ['Ctrl + click a commit', 'Compare it with the selected commit'],
+  ['Right-click', 'Actions: copy, compare, branch, tag, check out, merge'],
+  ['/  or  Ctrl+F', 'Search branches and commits'],
+  ['H', 'Travel to HEAD (where you are)'],
+  ['0', 'Show the whole galaxy'],
+  ['+  /  −', 'Closer / farther'],
+  ['V', 'Next view: list, map, galaxy'],
+  ['B', 'Show or hide the branch list'],
+  ['Esc', 'Stop comparing, close panels, clear focus and filters'],
+];
+
+const MAP_GUIDE = (
+  <ul class="guide">
+    <li>
+      <strong>Newest is on the left.</strong> Time runs right, into the past. The dates on top tell you where you are.
+    </li>
+    <li>
+      <strong>Each row is a branch.</strong> Rows are reused once a branch is done, so the map stays short.
+    </li>
+    <li>
+      <strong>Faded lines are merged branches.</strong> Open work stays bright.
+    </li>
+    <li>
+      <strong>A line that fades out</strong> was too long to draw across the map. Hover it to see where it goes, click it to jump there.
+    </li>
+    <li>
+      <strong>The big glowing dot is HEAD</strong>, where you are. A dashed dot next to it means you have uncommitted changes.
+    </li>
+  </ul>
+);
+
+const GALAXY_GUIDE = (
+  <ul class="guide">
+    <li>
+      <strong>Each bright star is a commit.</strong> Merges, tags and branch tips are bigger. The tiny dim specks are only scenery.
+    </li>
+    <li>
+      <strong>Time runs outwards along the spiral.</strong> The oldest commits are near the centre, the newest on the rim.
+    </li>
+    <li>
+      <strong>The black hole is the first commit of main</strong>, where everything comes from.
+    </li>
+    <li>
+      <strong>The violet line is the main branch.</strong> Other branches leave it, travel next to it, and come back when they are merged.
+    </li>
+    <li>
+      <strong>The pulsing ring is HEAD</strong>, where you are. Light flows along its branch, towards newer commits.
+    </li>
+  </ul>
+);
+
+export function Help({ galaxy, onClose }: { galaxy: boolean; onClose(): void }) {
   return (
     <div class="modal-backdrop" onClick={onClose}>
       <div class="modal" role="dialog" aria-modal="true" aria-label="How to use Git Graph" onClick={(e) => e.stopPropagation()}>
         <header>
-          <h2>How to read the map</h2>
+          <h2>{galaxy ? 'How to read the galaxy' : 'How to read the map'}</h2>
           <button class="icon-btn" onClick={onClose} aria-label="Close">
             <Icon name="close" />
           </button>
         </header>
         <div class="modal-body">
-          <ul class="guide">
-            <li>
-              <strong>Newest is on the left.</strong> Time runs right, into the past. The dates on top tell you where you are.
-            </li>
-            <li>
-              <strong>Each row is a branch.</strong> Rows are reused once a branch is done, so the map stays short.
-            </li>
-            <li>
-              <strong>Faded lines are merged branches.</strong> Open work stays bright.
-            </li>
-            <li>
-              <strong>A line that fades out</strong> was too long to draw across the map. Hover it to see where it goes, click it to jump there.
-            </li>
-            <li>
-              <strong>The big glowing dot is HEAD</strong>, where you are. A dashed dot next to it means you have uncommitted changes.
-            </li>
-          </ul>
+          {galaxy ? GALAXY_GUIDE : MAP_GUIDE}
           <table class="keys">
             <tbody>
-              {KEYS.map(([k, v]) => (
+              {(galaxy ? GALAXY_KEYS : KEYS).map(([k, v]) => (
                 <tr key={k}>
                   <td>
                     <kbd>{k}</kbd>

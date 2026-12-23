@@ -1512,3 +1512,109 @@ canvas.map {
 .list-scroll {
   scrollbar-gutter: stable;
 }
+
+/* ---------- Galaxy view ---------- */
+.galaxy-host {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background: #05060d;
+  cursor: grab;
+}
+
+.galaxy-host.dragging,
+.galaxy-host.dragging canvas {
+  cursor: grabbing !important;
+}
+
+.galaxy-host canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.stage.galaxy-mode .map,
+.stage.galaxy-mode .minimap {
+  display: none;
+}
+
+.stage.galaxy-mode .map-controls {
+  top: 10px;
+}
+
+.stage.galaxy-mode .stage-chips {
+  top: 12px;
+}
+
+/* How to move, until you move for the first time. */
+.fly-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 48px;
+  transform: translateX(-50%);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 20px;
+  width: max-content;
+  max-width: calc(100% - 32px);
+  padding: 8px 16px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: 0 4px 14px var(--shadow);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+/* The details window: floats next to its star. */
+.float-card {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 5;
+  width: 320px;
+  max-width: calc(100% - 72px);
+  max-height: min(460px, calc(100% - 24px));
+  display: flex;
+  border-radius: 10px;
+  background: var(--side-bg);
+  border: 1px solid var(--border);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+  cursor: default;
+  user-select: text;
+  touch-action: auto;
+  opacity: 0;
+  visibility: hidden;
+}
+
+.float-card.shown {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 160ms ease-out;
+}
+
+.float-card .details {
+  flex: 1;
+  min-width: 0;
+  background: none;
+  border: none;
+  animation: none;
+}
+
+.float-card .d-top {
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.float-card.moving .d-top {
+  cursor: grabbing;
+}
+
+.float-follow {
+  position: absolute;
+  top: 8px;
+  right: 40px;
+}

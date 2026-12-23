@@ -22,11 +22,13 @@ export interface Settings {
   folded: string[];
   /** Only this person's commits are bright (see personKey), or null for everyone. */
   author: string | null;
-  /** Which view shows: the list (one commit per row) or the map. */
-  view: 'list' | 'map';
+  /** Which view shows: the list (one commit per row), the flat map or the 3D galaxy. */
+  view: 'list' | 'map' | 'galaxy';
+  /** The person has moved around the galaxy, so it no longer explains how. */
+  galaxyKnown: boolean;
 }
 
-const DEFAULTS: Settings = { shorten: true, dimMerged: true, sidebar: true, hidden: [], folded: ['merged', 'tags'], author: null, view: 'list' };
+const DEFAULTS: Settings = { shorten: true, dimMerged: true, sidebar: true, hidden: [], folded: ['merged', 'tags'], author: null, view: 'list', galaxyKnown: false };
 
 export function loadSettings(): Settings {
   const s = (api.getState() as Partial<Settings> | undefined) ?? {};

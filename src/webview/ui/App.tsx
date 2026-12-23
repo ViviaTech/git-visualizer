@@ -3,6 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { computeLayout } from '../../core/layout';
 import type { HostMessage } from '../../core/protocol';
 import type { CommitDetails, CompareResult, GraphData, PullsInfo, RefTarget, RepoPayload } from '../../core/types';
+import { GalaxyController } from '../galaxy/controller';
+import type { Pose } from '../galaxy/flight';
 import { ListView } from '../list/listView';
 import { MapController, type ContextTarget, type Hover } from '../map/controller';
 import { buildModel } from '../map/model';
@@ -20,6 +22,7 @@ import { Sidebar } from './Sidebar';
 import { loadSettings, post, saveSettings, type Settings } from './vscode';
 
 type Status = { kind: 'loading' } | { kind: 'ready' } | { kind: 'error'; message: string };
+const VIEWS: Settings['view'][] = ['list', 'map', 'galaxy'];
 type MenuState = { target: ContextTarget; x: number; y: number } | null;
 
 /** Older commit first: lower generation, then earlier time. */
@@ -39,6 +42,7 @@ export function App() {
   const [details, setDetails] = useState<Map<string, CommitDetails>>(new Map());
   const [hover, setHover] = useState<Hover | null>(null);
   const [zoomText, setZoomText] = useState('');
+  const [galaxyText, setGalaxyText] = useState('');
   const [help, setHelp] = useState(false);
   const [toast, setToast] = useState('');
   const [searchFocus, setSearchFocus] = useState(0);
@@ -171,22 +175,24 @@ export function App() {
     ctrl.current?.setModel(model, keepView || samePayload);
   }, [model]);
 
+  const mapState = () => ({
+    focus,
+    selected,
+    compare: comparing ? compare : -1,
+    hidden,
+    dimMerged: settings.dimMerged,
+    uncommitted: payload?.uncommitted ?? 0,
+    authorMask: masks.authorMask,
+    chainMask: masks.chainMask,
+    pulls: pullNumbers,
+  });
   useEffect(() => {
-    ctrl.current?.setState({
-      focus,
-      selected,
-      compare: comparing ? compare : -1,
-      hidden,
-      dimMerged: settings.dimMerged,
-      uncommitted: payload?.uncommitted ?? 0,
-      authorMask: masks.authorMask,
-      chainMask: masks.chainMask,
-      pulls: pullNumbers,
-    });
+    ctrl.current?.setState(mapState());
   }, [focus, selected, compare, hidden, settings.dimMerged, payload?.uncommitted, masks, pullNumbers]);
 
   // --- List view ---------------------------------------------------------------------
   const isList = settings.view === 'list';
+  const isGalaxy = settings.view === 'galaxy';
   const viewRef = useRef(settings.view);
   viewRef.current = settings.view;
   const graphRef = useRef(graph);
@@ -238,6 +244,74 @@ export function App() {
     list.current?.set(listState());
   }, [graph, model, hidden, focus, selected, compare, settings.dimMerged, payload?.uncommitted, masks, pullNumbers, stats, avatars]);
 
+  // --- Galaxy view -------------------------------------------------------------------
+  const galaxyHost = useRef<HTMLDivElement>(null);
+  const galaxy = useRef<GalaxyController | null>(null);
+  const [galaxyError, setGalaxyError] = useState(false);
+  /** The details window was dragged away from its star. */
+  const [parked, setParked] = useState(false);
+  const cardRef = useRef<HTMLDivElement>(null);
+  /** Where the camera was, so leaving and coming back doesn't lose your place. */
+  const galaxyPose = useRef<Pose | null>(null);
+  const galaxyPayload = useRef<RepoPayload | null>(null);
+  const canFly = useRef(true);
+  canFly.current = !menu && !popover && !help;
+  useEffect(() => {
+    if (!isGalaxy || !galaxyHost.current) return;
+    let g: GalaxyController;
+    try {
+      g = new GalaxyController(galaxyHost.current, {
+        onSelect: select,
+        onCompare: compareWith,
+        onFocus: (i) => setFocus(i),
+        onContext: (target, x, y) => {
+          setPopover(null);
+          setMenu({ target, x, y });
+        },
+        onHover: setHover,
+        onStatus: setGalaxyText,
+        onOpenChanges: () => post({ type: 'openChanges' }),
+        canFly: () => canFly.current,
+        onMoved: () => update({ galaxyKnown: true }),
+        onPark: setParked,
+      });
+    } catch (err) {
+      console.error(err);
+      setGalaxyError(true);
+      return;
+    }
+    galaxy.current = g;
+    return () => {
+      galaxyPose.current = g.pose();
+      g.dispose();
+      galaxy.current = null;
+      setHover(null);
+      setParked(false);
+    };
+  }, [isGalaxy]);
+  useEffect(() => {
+    const g = galaxy.current;
+    if (!g || !graph) return;
+    // As on the map: only a fresh payload may move the camera back to the start.
+    const stay = keepView || galaxyPayload.current === payload;
+    const pose = galaxyPayload.current && stay ? (galaxyPose.current ?? g.pose()) : null;
+    galaxyPose.current = null;
+    galaxyPayload.current = payload;
+    g.setGraph(graph, pose);
+    g.setState(mapState());
+  }, [graph, isGalaxy]);
+  useEffect(() => {
+    galaxy.current?.setState(mapState());
+  }, [focus, selected, compare, hidden, settings.dimMerged, payload?.uncommitted, masks, pullNumbers]);
+  // The window with the details floats over the galaxy, which moves it with its star.
+  const hasCard = isGalaxy && !galaxyError && selected >= 0 && !!graph?.commits[selected];
+  useEffect(() => {
+    galaxy.current?.card.attach(hasCard ? cardRef.current : null);
+  }, [hasCard]);
+  useEffect(() => ctrl.current?.setPaused(settings.view !== 'map'), [settings.view]);
+  /** The view you can fly around in: the galaxy when it's open, or else the map. */
+  const viewer = () => galaxy.current ?? ctrl.current;
+
   // Ask for file details when a commit is selected.
   useEffect(() => {
     if (!graph || selected < 0) return;
@@ -283,16 +357,16 @@ export function App() {
     const g = graphRef.current;
     if (viewRef.current === 'list') {
       if (g) list.current?.scrollToCommit(g.chains[i].tip);
-    } else ctrl.current?.flyToChain(i);
+    } else viewer()?.flyToChain(i);
   }, []);
   const goToCommit = useCallback((i: number) => {
     select(i);
     if (viewRef.current === 'list') list.current?.scrollToCommit(i);
-    else ctrl.current?.flyToCommit(i);
+    else viewer()?.flyToCommit(i);
   }, []);
-  /** Arrow keys in the list: move the selection one row. */
+  /** Arrow keys: one row in the list, or one commit along the branch in the galaxy. */
   const step = (delta: number) => {
-    const next = list.current?.neighbour(selected, delta) ?? -1;
+    const next = (isGalaxy ? galaxy.current?.neighbour(selected, -delta) : list.current?.neighbour(selected, delta)) ?? -1;
     if (next >= 0) goToCommit(next);
   };
   const goHead = () => {
@@ -379,8 +453,8 @@ export function App() {
 
   const mapMenu = (): MenuItem[] => [
     { label: 'Go to HEAD', icon: 'target', hint: 'H', run: goHead },
-    { label: 'Show everything', icon: 'fit', hint: '0', run: () => ctrl.current?.fitAll() },
-    { label: 'Fit time to width', icon: 'fitTime', run: () => ctrl.current?.fitTime() },
+    { label: 'Show everything', icon: 'fit', hint: '0', run: () => viewer()?.fitAll() },
+    ...(isGalaxy ? [] : [{ label: 'Fit time to width', icon: 'fitTime', run: () => ctrl.current?.fitTime() }]),
   ];
 
   // --- Keyboard ---------------------------------------------------------------------------
@@ -395,16 +469,19 @@ export function App() {
         return;
       }
       if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
-      const c = ctrl.current;
+      // The galaxy flies with W A S D Q E and handles those itself.
+      if (isGalaxy && !help && /^Key[WASDQE]$/.test(e.code)) return;
+      const c = isGalaxy ? null : ctrl.current;
+      const nextView = () => update({ view: VIEWS[(VIEWS.indexOf(settings.view) + 1) % VIEWS.length] });
       const keys: Record<string, () => void> = {
-        '+': () => c?.zoom(1.5),
-        '=': () => c?.zoom(1.5),
-        '-': () => c?.zoom(1 / 1.5),
+        '+': () => viewer()?.zoom(1.5),
+        '=': () => viewer()?.zoom(1.5),
+        '-': () => viewer()?.zoom(1 / 1.5),
         ']': () => c?.stretchTime(1.5),
         '[': () => c?.stretchTime(1 / 1.5),
-        '0': () => (isList ? list.current?.scrollToTop() : c?.fitAll()),
-        v: () => update({ view: isList ? 'map' : 'list' }),
-        V: () => update({ view: isList ? 'map' : 'list' }),
+        '0': () => (isList ? list.current?.scrollToTop() : viewer()?.fitAll()),
+        v: nextView,
+        V: nextView,
         h: goHead,
         H: goHead,
         b: () => update({ sidebar: !settings.sidebar }),
@@ -412,10 +489,10 @@ export function App() {
         '?': () => setHelp(true),
         a: () => setPopover('people'),
         A: () => setPopover('people'),
-        ArrowLeft: () => c?.pan(90, 0),
-        ArrowRight: () => c?.pan(-90, 0),
-        ArrowUp: () => (isList ? step(-1) : c?.pan(0, 90)),
-        ArrowDown: () => (isList ? step(1) : c?.pan(0, -90)),
+        ArrowLeft: () => (isGalaxy ? step(1) : c?.pan(90, 0)),
+        ArrowRight: () => (isGalaxy ? step(-1) : c?.pan(-90, 0)),
+        ArrowUp: () => (isList || isGalaxy ? step(-1) : c?.pan(0, 90)),
+        ArrowDown: () => (isList || isGalaxy ? step(1) : c?.pan(0, -90)),
         Escape: () => {
           if (help) setHelp(false);
           else if (comparing) setCompare(-1);
@@ -439,8 +516,37 @@ export function App() {
   const headChain = graph && graph.head >= 0 ? graph.chains[graph.commits[graph.head].chain] : null;
   const openCount = graph ? graph.chains.filter((c) => c.nameSource === 'ref' && !c.merged && c.kind !== 'tag').length : 0;
 
+  /** Details of the selected commit, or of the comparison. */
+  const panel = (
+    <>
+      {comparing && graph && (
+        <Compare
+          data={graph}
+          colors={colors}
+          older={comparing[0]}
+          newer={comparing[1]}
+          result={compares.get(compareKey)}
+          onClose={() => setCompare(-1)}
+          onGoTo={(i) => (isList ? list.current?.scrollToCommit(i) : viewer()?.flyToCommit(i))}
+        />
+      )}
+      {!comparing && selected >= 0 && graph && graph.commits[selected] && (
+        <Details
+          data={graph}
+          colors={colors}
+          index={selected}
+          details={details.get(graph.commits[selected].hash)}
+          pull={matched.get(graph.commits[selected].chain)}
+          onClose={() => setSelected(-1)}
+          onGoTo={goToCommit}
+          onFocus={(i) => focusChain(i)}
+        />
+      )}
+    </>
+  );
+
   return (
-    <div class={`app ${settings.sidebar ? 'with-side' : ''} ${selected >= 0 && graph ? 'with-details' : ''}`}>
+    <div class={`app ${settings.sidebar ? 'with-side' : ''} ${selected >= 0 && graph && !isGalaxy ? 'with-details' : ''}`}>
       <header class="toolbar">
         <button
           class={`icon-btn ${settings.sidebar ? 'on' : ''}`}
@@ -472,16 +578,20 @@ export function App() {
             <Icon name="list" size={14} />
             List
           </button>
-          <button class={!isList ? 'on' : ''} aria-pressed={!isList} title="Pan and zoom the history (V)" onClick={() => update({ view: 'map' })}>
+          <button class={settings.view === 'map' ? 'on' : ''} aria-pressed={settings.view === 'map'} title="Pan and zoom the history (V)" onClick={() => update({ view: 'map' })}>
             <Icon name="map" size={14} />
             Map
+          </button>
+          <button class={isGalaxy ? 'on' : ''} aria-pressed={isGalaxy} title="Fly through the history in 3D (V)" onClick={() => update({ view: 'galaxy' })}>
+            <Icon name="galaxy" size={14} />
+            Galaxy
           </button>
         </div>
         <div class="tool-group" role="group" aria-label="Filters">
           <div class="pop-anchor">
             <button
               class={`icon-btn ${author ? 'on' : ''}`}
-              title={authorPerson ? `Showing commits by ${authorPerson.name} (A)` : 'Filter by author (A)'}
+              title={(authorPerson ? `Showing commits by ${authorPerson.name}` : 'Filter by author') + (isGalaxy ? '' : ' (A)')}
               aria-label="Filter by author"
               aria-expanded={popover === 'people'}
               onClick={() => setPopover(popover === 'people' ? null : 'people')}
@@ -513,7 +623,7 @@ export function App() {
         </div>
         <div class="tool-group" role="group" aria-label="Map options">
           <button
-            hidden={isList}
+            hidden={settings.view !== 'map'}
             class={`icon-btn ${settings.shorten ? 'on' : ''}`}
             title={settings.shorten ? 'Long lines are shortened (click to draw them in full)' : 'Shorten long lines'}
             aria-pressed={settings.shorten}
@@ -534,7 +644,7 @@ export function App() {
           <button class="icon-btn" title="Refresh" aria-label="Refresh" onClick={() => post({ type: 'refresh' })}>
             <Icon name="refresh" />
           </button>
-          <button class="icon-btn" title="How to read the map (?)" aria-label="Help" onClick={() => setHelp(true)}>
+          <button class="icon-btn" title={isGalaxy ? 'How to read the galaxy (?)' : 'How to read the map (?)'} aria-label="Help" onClick={() => setHelp(true)}>
             <Icon name="help" />
           </button>
         </div>
@@ -566,24 +676,25 @@ export function App() {
         />
       )}
 
-      <main class={`stage ${isList ? 'list-mode' : ''}`} ref={stageRef}>
-        {isList && <div class="list-host" ref={listHost} />}
+      <main class={`stage ${isList ? 'list-mode' : ''} ${isGalaxy ? 'galaxy-mode' : ''}`} ref={stageRef}>
+        {isList && <div key="list" class="list-host" ref={listHost} />}
+        {isGalaxy && <div key="galaxy" class="galaxy-host" ref={galaxyHost} />}
         <canvas ref={canvasRef} class="map" role="img" aria-label="Map of the git history. Newest commits are on the left." />
         <div class="map-controls" role="group" aria-label="Zoom">
-          <button class="icon-btn" title="Zoom in (+)" aria-label="Zoom in" onClick={() => ctrl.current?.zoom(1.5)}>
+          <button class="icon-btn" title="Zoom in (+)" aria-label="Zoom in" onClick={() => viewer()?.zoom(1.5)}>
             <Icon name="plus" />
           </button>
-          <button class="icon-btn" title="Zoom out (−)" aria-label="Zoom out" onClick={() => ctrl.current?.zoom(1 / 1.5)}>
+          <button class="icon-btn" title="Zoom out (−)" aria-label="Zoom out" onClick={() => viewer()?.zoom(1 / 1.5)}>
             <Icon name="minus" />
           </button>
-          <button class="icon-btn" title="Show everything (0)" aria-label="Show everything" onClick={() => ctrl.current?.fitAll()}>
+          <button class="icon-btn" title="Show everything (0)" aria-label="Show everything" onClick={() => viewer()?.fitAll()}>
             <Icon name="fit" />
           </button>
           <button class="icon-btn" title="Go to HEAD (H)" aria-label="Go to HEAD" onClick={goHead}>
             <Icon name="target" />
           </button>
         </div>
-        <div class="zoom-chip">{zoomText}</div>
+        <div class="zoom-chip">{isGalaxy ? galaxyText : zoomText}</div>
         <canvas ref={miniRef} class="minimap" title="Overview: click to jump" />
         <div class="stage-chips">
           {focus >= 0 && graph && graph.chains[focus] && (
@@ -637,32 +748,39 @@ export function App() {
             <span class="muted">Make your first commit and it will show up here.</span>
           </div>
         )}
+        {isGalaxy && galaxyError && (
+          <div class="overlay">
+            <strong>The galaxy needs 3D graphics</strong>
+            <span class="muted">WebGL is turned off or not available here. The map shows the same history.</span>
+            <button class="btn" onClick={() => update({ view: 'map' })}>
+              Open the map
+            </button>
+          </div>
+        )}
+        {isGalaxy && !galaxyError && !settings.galaxyKnown && !toast && graph && graph.commits.length > 0 && (
+          <div class="fly-hint">
+            <span>Drag to turn</span>
+            <span>Scroll to get closer</span>
+            <span>Click a star to travel to it</span>
+            <span>
+              <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> to fly
+            </span>
+          </div>
+        )}
+        {hasCard && (
+          <div class="float-card" ref={cardRef}>
+            {panel}
+            {parked && (
+              <button class="icon-btn float-follow" title="Follow the commit again" aria-label="Follow the commit again" onClick={() => galaxy.current?.card.follow()}>
+                <Icon name="target" />
+              </button>
+            )}
+          </div>
+        )}
         {toast && <div class="toast">{toast}</div>}
       </main>
 
-      {comparing && graph && (
-        <Compare
-          data={graph}
-          colors={colors}
-          older={comparing[0]}
-          newer={comparing[1]}
-          result={compares.get(compareKey)}
-          onClose={() => setCompare(-1)}
-          onGoTo={(i) => ctrl.current?.flyToCommit(i)}
-        />
-      )}
-      {!comparing && selected >= 0 && graph && graph.commits[selected] && (
-        <Details
-          data={graph}
-          colors={colors}
-          index={selected}
-          details={details.get(graph.commits[selected].hash)}
-          pull={matched.get(graph.commits[selected].chain)}
-          onClose={() => setSelected(-1)}
-          onGoTo={goToCommit}
-          onFocus={(i) => focusChain(i)}
-        />
-      )}
+      {!isGalaxy && panel}
 
       {menu && graph && (
         <ContextMenu
@@ -680,7 +798,7 @@ export function App() {
         />
       )}
 
-      {help && <Help onClose={() => setHelp(false)} />}
+      {help && <Help galaxy={isGalaxy} onClose={() => setHelp(false)} />}
     </div>
   );
 }

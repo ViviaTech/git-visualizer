@@ -126,6 +126,12 @@ const paths: Record<string, JSX.Element> = {
     </>
   ),
   map: <path d="M1.5 3.5 5.5 2l5 1.5 4-1.5v10.5l-4 1.5-5-1.5-4 1.5ZM5.5 2v10.5M10.5 3.5V14" />,
+  galaxy: (
+    <>
+      <circle cx="8" cy="8" r="1.4" />
+      <path d="M8 4.2c3-.6 5 1.2 5 3.8 0 3.4-2.8 6-6.4 6M8 11.8c-3 .6-5-1.2-5-3.8C3 4.6 5.8 2 9.4 2" />
+    </>
+  ),
   trash: <path d="M2.5 4.5h11M6 4.5V2.8h4v1.7M4 4.5l.7 9h6.6l.7-9M6.7 7v4M9.3 7v4" />,
   message: <path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2Z" />,
 };
